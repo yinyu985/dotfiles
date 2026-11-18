@@ -394,14 +394,27 @@ _wsvc() {
 
 # 日志/PID 一律放 ~/.pi（logs/ + run/），不往家目录拉屎
 # 默认绑 0.0.0.0（局域网可访问），密码从 ~/.pi/pi-web.password 读，必须有。
+# Tailscale Serve 的域名自动加入白名单；额外域名用 PI_WEB_ALLOWED_HOSTS 指定。
 # 只给本机用: PI_WEB_HOSTNAME=127.0.0.1 piweb restart
 piweb() { local p=${PI_WEB_PORT:-30141}
   local pw=${PI_WEB_PASSWORD:-$(cat ~/.pi/pi-web.password 2>/dev/null)}
   [[ -n $pw ]] || { echo "缺少密码：~/.pi/pi-web.password" >&2; return 1; }
+  local hosts=${PI_WEB_ALLOWED_HOSTS:-} ts_host
+  if command -v tailscale >/dev/null 2>&1; then
+    ts_host=$(tailscale status --json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    print(json.load(sys.stdin).get("Self", {}).get("DNSName", "").rstrip("."))
+except (ValueError, AttributeError):
+    pass
+' 2>/dev/null)
+    [[ -n $ts_host ]] && hosts="${hosts:+$hosts,}$ts_host"
+  fi
   _wsvc pi-web "$p" ~/.pi/logs/pi-web.log ~/.pi/run/pi-web.pid "${1:-start}" \
     env "PI_WEB_IDLE_TIMEOUT_MS=${PI_WEB_IDLE_TIMEOUT_MS:-0}" \
         "PI_WEB_HOSTNAME=${PI_WEB_HOSTNAME:-0.0.0.0}" \
         "PI_WEB_PASSWORD=$pw" \
+        "PI_WEB_ALLOWED_HOSTS=$hosts" \
         pi-web --no-open "${@:2}" }
 
 # agent-manager（~/Documents/agent-manager）：端口写死在 server.js，不能改
