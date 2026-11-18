@@ -416,6 +416,19 @@ amgr() { local p=9876 d=${AGENT_MANAGER_DIR:-$HOME/Documents/agent-manager}
   fi
   _wsvc agent-manager "$p" "$l" "$f" "${1:-start}" node "$d/server.js" }
 
+# meeting-transcript（~/Documents/meeting-transcript）：会议转录，端口 8787
+# 用法同 piweb：mt / mt open / stop / restart / status / logs
+# 只给本机用：转写正文是私人对话，server.py 既没有登录认证也只绑 127.0.0.1，
+# 不要改成 0.0.0.0 或做端口转发把历史记录暴露到局域网。
+mt() { local p=${MEETING_TRANSCRIPT_PORT:-8787} d=${MEETING_TRANSCRIPT_DIR:-$HOME/Documents/meeting-transcript}
+  [[ -f $d/server.py ]] || { echo "找不到 $d/server.py" >&2; return 1; }
+  local l=~/.pi/logs/meeting-transcript.log f=~/.pi/run/meeting-transcript.pid
+  if [[ $1 == open ]]; then
+    local url=$(_wsvc meeting-transcript "$p" "$l" "$f" start python3 -u "$d/server.py" --port "$p") || return
+    open "$url"; return
+  fi
+  _wsvc meeting-transcript "$p" "$l" "$f" "${1:-start}" python3 -u "$d/server.py" --port "$p" }
+
 # >>> ai-coding-trace qoder-token-usage >>>
 export QODER_EXPOSE_TOKEN_USAGE=1
 export QODERCN_EXPOSE_TOKEN_USAGE=1
