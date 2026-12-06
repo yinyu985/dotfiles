@@ -11,3 +11,5 @@ if hs.host.localizedName() == "yy的Mac mini" then
 elseif _G.redmiDisplayPanel then
     _G.redmiDisplayPanel.stop()
 end
+
+require("action_menu")
