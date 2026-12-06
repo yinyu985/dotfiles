@@ -173,27 +173,11 @@ alias glo='git log --oneline --decorate --graph | head -50'
 alias gls='git log --stat | head -50'
 
 # 浏览器别名
-alias ge='open -na "Google Chrome" --args --ignore-certificate-errors --ignore-urlfetcher-cert-requests --remote-debugging-port=9222'
 alias he='open -na "Helium" --args --ignore-certificate-errors --ignore-urlfetcher-cert-requests --remote-debugging-port=9222'
-alias fedora='/Applications/OrbStack.app/Contents/MacOS/bin/orb -m fedora'
 
 # ---------------------------------------------------------------------------
 # 函数
 # ---------------------------------------------------------------------------
-
-# Chrome-Agent 启动器（独立 profile + 动态调试端口：显式端口不写 DevToolsActivePort，
-# 用 0 让 Chrome 自己挑，MCP 才能靠 --autoConnect 找到它，也永远不会跟 he/ge 撞车）
-gac() {
-  open -na "Google Chrome" --args \
-    --user-data-dir="$HOME/Library/Application Support/Google/Chrome-Agent" \
-    --profile-directory="Default" \
-    --remote-debugging-port=0 \
-    --remote-debugging-address=127.0.0.1 \
-    --ignore-certificate-errors \
-    --ignore-urlfetcher-cert-requests \
-    --no-first-run \
-    --no-default-browser-check
-}
 
 # 历史查看
 alias h='fc -l -t "%Y-%m-%d %H:%M:%S" -d'
@@ -337,10 +321,6 @@ ig() {
   return "$failed"
 }
 
-# Agent 配置保护（锁/解锁）
-gai() { command "$HOME/.local/bin/agent-config-protection" unlock }
-suo() { command "$HOME/.local/bin/agent-config-protection" lock }
-
 # ---------------------------------------------------------------------------
 # 开发环境
 # ---------------------------------------------------------------------------
@@ -354,8 +334,11 @@ export PATH="$GOPATH/bin:$PATH"
 export PATH="$HOME/Library/Python/3.9/bin:$PATH"
 
 # Tailscale CLI
+# 官方 App 里的可执行文件叫 Tailscale（大写 T）。APFS 大小写不敏感，小写也能解析，
+# 但 zsh 的 correct 会按字面比对、提示“是否要改成 Tailscale”。加别名彻底消除提示。
 if [[ -d /Applications/Tailscale.app/Contents/MacOS ]]; then
   export PATH="/Applications/Tailscale.app/Contents/MacOS:$PATH"
+  alias tailscale='/Applications/Tailscale.app/Contents/MacOS/tailscale'
 fi
 
 # 其他 PATH
@@ -471,7 +454,15 @@ mt() { local p=${MEETING_TRANSCRIPT_PORT:-8787} d=${MEETING_TRANSCRIPT_DIR:-$HOM
   fi
   _wsvc meeting-transcript "$p" "$l" "$f" "${1:-start}" python3 -u "$d/server.py" --port "$p" }
 
-# >>> ai-coding-trace qoder-token-usage >>>
-export QODER_EXPOSE_TOKEN_USAGE=1
-export QODERCN_EXPOSE_TOKEN_USAGE=1
-# <<< ai-coding-trace qoder-token-usage <<<
+# >>> tmux 保活: AIC (Codex) / AIP (pi) >>>
+# 会话不存在则新建，已存在则恢复，SSH 断开后进程继续运行。
+
+# 普通模式
+alias aic='tmux new-session -A -s codex codex --dangerously-bypass-approvals-and-sandbox'
+alias aip='tmux new-session -A -s pi pi'
+
+# Control Mode
+alias aicc='tmux -CC new-session -A -s codex codex --dangerously-bypass-approvals-and-sandbox'
+alias aipcc='tmux -CC new-session -A -s pi pi'
+
+# <<< tmux 保活: AIC (Codex) / AIP (pi) <<<
