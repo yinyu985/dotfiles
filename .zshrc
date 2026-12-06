@@ -37,17 +37,46 @@ if ! (( $+functions[compdef] )); then
 fi
 
 # ---------------------------------------------------------------------------
-# Antidote 插件管理器
+# Antidote 插件管理器（brew 安装：brew install antidote）
+#   已装 → 直接用；没装但 brew 在 → 自动装一次（每个配置只试一次）；
+#   连 brew 都没有 → 静默跳过，不提示、不干活。
+# 插件清单 ~/.zsh_plugins.txt；静态加载脚本 ~/.zsh_plugins.zsh（已 gitignore，
+# 清单改动后自动重新生成，正常启动不跑 antidote 逻辑）。
 # ---------------------------------------------------------------------------
-if [[ -f /opt/homebrew/opt/antidote/share/antidote/antidote.zsh ]]; then
-  source /opt/homebrew/opt/antidote/share/antidote/antidote.zsh
-elif [[ -f "$HOME/.local/share/antidote/antidote.zsh" ]]; then
-  source "$HOME/.local/share/antidote/antidote.zsh"
-fi
+_zsh_antidote_load() {
+  local f=/opt/homebrew/opt/antidote/share/antidote/antidote.zsh
+  local tok=~/.cache/antidote-brew-install.tried
+  [[ -r $f ]] && { source $f; return 0 }
 
-if (( $+functions[antidote] )) && [[ -f ~/.zsh_plugins.txt ]]; then
-  antidote load ~/.zsh_plugins.txt
+  # 没装：只有「交互式 + 有 brew」才处理，否则静默返回
+  [[ -o interactive ]] || return 1
+  (( $+commands[brew] )) || return 1
+
+  if [[ ! -f $tok ]]; then
+    mkdir -p ${tok:h} && : >$tok
+    print -u2 "antidote 未安装，正在执行 brew install antidote …"
+    if brew install antidote >/dev/null 2>&1 && [[ -r $f ]]; then
+      source $f
+      print -u2 "antidote 安装完成"
+      return 0
+    fi
+  fi
+  print -u2 "antidote 未安装，p10k 主题与插件不会加载。手动安装: brew install antidote"
+  return 1
+}
+
+if _zsh_antidote_load && [[ -f ~/.zsh_plugins.txt ]]; then
+  if [[ ! -s ~/.zsh_plugins.zsh || ~/.zsh_plugins.txt -nt ~/.zsh_plugins.zsh ]]; then
+    if antidote bundle <~/.zsh_plugins.txt >|~/.zsh_plugins.zsh.tmp 2>/dev/null; then
+      mv -f ~/.zsh_plugins.zsh.tmp ~/.zsh_plugins.zsh
+    else
+      rm -f ~/.zsh_plugins.zsh.tmp
+      print -u2 "antidote bundle 失败（多半是拉插件需要网络）：cd ~ && antidote bundle < ~/.zsh_plugins.txt > ~/.zsh_plugins.zsh"
+    fi
+  fi
+  [[ -s ~/.zsh_plugins.zsh ]] && source ~/.zsh_plugins.zsh
 fi
+unfunction _zsh_antidote_load
 
 # ---------------------------------------------------------------------------
 # Powerlevel10k 配置 (在 antidote 加载之后)

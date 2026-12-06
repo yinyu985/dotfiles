@@ -24,6 +24,7 @@
 | `.zprofile` | zsh 登录配置（OrbStack 集成） |
 | `.p10k.zsh` | powerlevel10k 主题配置 |
 | `.zsh_plugins.txt` | antidote 插件清单 |
+| `~/.zsh_plugins.zsh` | **生成文件，不入库**：antidote 静态加载脚本，清单改动后首次启动自动重建 |
 | `.hammerspoon/` | Hammerspoon 配置（独立子目录，密钥由 `secrets.lua` 的 .gitignore 排除） |
 | `config/git/ignore` | git 全局忽略规则 |
 | `agents/AGENTS.md` | 跨工具通用规则，链接到 `~/.pi/agent/AGENTS.md` 和 `~/.codex/AGENTS.md` |
@@ -40,6 +41,13 @@ cd ~/Documents/dotfiles
 
 - 默认**跳过已存在的文件**，绝不覆盖你机器上已有的配置
 - 带 `--force` 才会备份（`~/.dotfiles-backup-<时间戳>`）后替换
+
+### 依赖
+
+- `antidote`（zsh 插件管理器）必须用 Homebrew 安装：`brew install antidote`
+  - 已装：直接用
+  - 没装但 `brew` 在：首次开交互式 shell 会自动 `brew install antidote` 装一次（只试一次，标记在 `~/.cache/antidote-brew-install.tried`）
+  - 连 `brew` 都没有：静默跳过，p10k 主题和插件不加载，shell 仍可用
 
 ## 更新
 
