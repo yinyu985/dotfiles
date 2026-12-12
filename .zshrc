@@ -325,10 +325,10 @@ ig() {
 # 开发环境
 # ---------------------------------------------------------------------------
 
-# Go
-export GOPROXY=https://proxy.golang.org,direct
-export GOPATH=$HOME/go
-export PATH="$GOPATH/bin:$PATH"
+# Go（已卸载 Go 工具链，GOPATH/PATH 配置移除）
+# export GOPROXY=https://proxy.golang.org,direct
+# export GOPATH=$HOME/go
+# export PATH="$GOPATH/bin:$PATH"
 
 # Python
 export PATH="$HOME/Library/Python/3.9/bin:$PATH"

@@ -1,6 +1,22 @@
+-- MiDial: 把小米/红米显示器的音量做成一个浮动滑块
+--
+-- 显示器那套 Android 系统自带 mi_connect 的 HTTP 接口，能直接读音量和发遥控器按键。
+-- 这个脚本只走这条 HTTP 路径：不碰 ADB，不碰蓝牙，显示器掉线就退回后台重试。
+--
+-- 用法：
+--   1. cp mi_dial.lua ~/.hammerspoon/
+--   2. 在 init.lua 里 require("mi_dial")
+--   3. 点菜单栏图标，或者 miDial.toggle()
+--
+-- 接口（在你的显示器上需要先确认这条路通）：
+--   GET /controller?action=getvolume                        -> {"status":0,"data":{"volume":26,"maxVolume":100}}
+--   GET /controller?action=keyevent&keycode=volumeup
+--   GET /controller?action=keyevent&keycode=volumedown
+
 local hs = hs
 local M = {}
 
+-- 改这两行就行。HOST 是显示器在局域网里的地址，PORT 是它 HTTP 服务的端口。
 local HOST = "192.168.31.164"
 local PORT = 6095
 local BASE_URL = "http://" .. HOST .. ":" .. PORT
@@ -9,14 +25,14 @@ local RETRY_SECONDS = 10
 
 local log = {}
 local function emit(level, fmt, ...)
-    print(string.format("-- [volume] %-5s %s", level, string.format(fmt, ...)))
+    print(string.format("-- [mi_dial] %-5s %s", level, string.format(fmt, ...)))
 end
 function log:info(fmt, ...) emit("INFO", fmt, ...) end
 function log:warn(fmt, ...) emit("WARN", fmt, ...) end
 function log:error(fmt, ...) emit("ERROR", fmt, ...) end
 
-if _G.redmiDisplayPanel then _G.redmiDisplayPanel.stop() end
-_G.redmiDisplayPanel = M
+if _G.miDial then _G.miDial.stop() end
+_G.miDial = M
 
 local s = {
     connected = false,
@@ -268,7 +284,7 @@ local HTML = [=[
 <input id="volume" type="range" min="0" max="100" value="0" aria-label="目标音量" disabled>
 <div class="actions"><button id="minus" aria-label="减音量" disabled>减音量</button><button id="plus" aria-label="加音量" disabled>加音量</button></div></section>
 <div class="notice" id="notice" role="status" hidden></div>
-</main><script>(()=>{const slider=document.getElementById('volume'),actual=document.getElementById('actual'),target=document.getElementById('target'),targetWrap=document.getElementById('target-wrap'),state=document.getElementById('state'),notice=document.getElementById('notice');let dragging=false,lastCommit=null;function post(action,value){window.webkit.messageHandlers.redmiPanel.postMessage({action,value});}function fill(value){slider.value=value;slider.style.setProperty('--fill',value+'%');}function preview(){fill(+slider.value);target.textContent=slider.value+'%';targetWrap.hidden=false;}function commit(){if(!dragging&&lastCommit===+slider.value)return;dragging=false;lastCommit=+slider.value;post('target',lastCommit);}slider.addEventListener('pointerdown',()=>{dragging=true;});slider.addEventListener('input',preview);slider.addEventListener('change',commit);slider.addEventListener('pointerup',()=>{if(dragging)commit();});slider.addEventListener('keydown',e=>{if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown'].includes(e.key))dragging=true;});document.getElementById('minus').onclick=()=>post('step',-1);document.getElementById('plus').onclick=()=>post('step',1);document.addEventListener('keydown',e=>{if(e.key==='Escape')post('close');});window.receiveState=s=>{actual.textContent=s.actual==null?'—':s.actual+'%';if(!dragging){const shown=s.target==null?s.actual:s.target;if(shown!=null)fill(shown);target.textContent=s.target==null?'—':s.target+'%';targetWrap.hidden=s.target==null;lastCommit=s.target;}const usable=s.actual!=null;slider.disabled=!usable;document.getElementById('minus').disabled=document.getElementById('plus').disabled=!usable;const mode=!s.connected?'offline':s.adjusting?'busy':'online';state.dataset.mode=mode;state.title=mode==='offline'?'自动重连中':mode==='busy'?'正在调整':'已连接';state.setAttribute('aria-label',state.title);notice.hidden=!s.error;notice.textContent=s.error||'';post('resize',Math.ceil(document.querySelector('.panel').getBoundingClientRect().height));};post('ready');})();</script></body></html>
+</main><script>(()=>{const slider=document.getElementById('volume'),actual=document.getElementById('actual'),target=document.getElementById('target'),targetWrap=document.getElementById('target-wrap'),state=document.getElementById('state'),notice=document.getElementById('notice');let dragging=false,lastCommit=null;function post(action,value){window.webkit.messageHandlers.miDial.postMessage({action,value});}function fill(value){slider.value=value;slider.style.setProperty('--fill',value+'%');}function preview(){fill(+slider.value);target.textContent=slider.value+'%';targetWrap.hidden=false;}function commit(){if(!dragging&&lastCommit===+slider.value)return;dragging=false;lastCommit=+slider.value;post('target',lastCommit);}slider.addEventListener('pointerdown',()=>{dragging=true;});slider.addEventListener('input',preview);slider.addEventListener('change',commit);slider.addEventListener('pointerup',()=>{if(dragging)commit();});slider.addEventListener('keydown',e=>{if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown'].includes(e.key))dragging=true;});document.getElementById('minus').onclick=()=>post('step',-1);document.getElementById('plus').onclick=()=>post('step',1);document.addEventListener('keydown',e=>{if(e.key==='Escape')post('close');});window.receiveState=s=>{actual.textContent=s.actual==null?'—':s.actual+'%';if(!dragging){const shown=s.target==null?s.actual:s.target;if(shown!=null)fill(shown);target.textContent=s.target==null?'—':s.target+'%';targetWrap.hidden=s.target==null;lastCommit=s.target;}const usable=s.actual!=null;slider.disabled=!usable;document.getElementById('minus').disabled=document.getElementById('plus').disabled=!usable;const mode=!s.connected?'offline':s.adjusting?'busy':'online';state.dataset.mode=mode;state.title=mode==='offline'?'自动重连中':mode==='busy'?'正在调整':'已连接';state.setAttribute('aria-label',state.title);notice.hidden=!s.error;notice.textContent=s.error||'';post('resize',Math.ceil(document.querySelector('.panel').getBoundingClientRect().height));};post('ready');})();</script></body></html>
 ]=]
 
 render = function()
@@ -296,7 +312,7 @@ end
 local opening = false
 local function createView()
     if view then return end
-    port = hs.webview.usercontent.new("redmiPanel"):setCallback(function(message)
+    port = hs.webview.usercontent.new("miDial"):setCallback(function(message)
         local b = message.body or message
         if type(b) ~= "table" or stopped then return end
         if b.action == "ready" then s.ready = true; render()
@@ -311,7 +327,7 @@ local function createView()
         { javaScriptCanOpenWindowsAutomatically = false }, port)
         :windowStyle({ "borderless" }):allowTextEntry(true):allowNewWindows(false)
         :transparent(true):shadow(true):level(hs.drawing.windowLevels.floating)
-        :windowTitle("REDMI 显示器音量")
+        :windowTitle("显示器音量")
         :windowCallback(function(action, _, focus)
             if action == "focusChange" and not focus and s.visible and not opening then M.hide() end
         end)
@@ -369,7 +385,7 @@ function M.stop()
     if menu then menu:delete(); menu = nil end
 end
 
-menu = hs.menubar.new(true, "redmiDisplayPanel")
+menu = hs.menubar.new(true, "miDial")
 if menu then
     -- Xiaomi 2021 logo: https://commons.wikimedia.org/wiki/File:Xiaomi_logo_(2021-).svg
     local svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-200.008 -199.727 512 512">'

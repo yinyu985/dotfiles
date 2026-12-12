@@ -17,5 +17,6 @@
 
 ## Tooling
 
-- For web searches, documentation lookups, and current events, use `brave-search` first.
-- Use `chrome-devtools` or `helium-browser` only when you need a login session, page interaction, a screenshot, or information that search cannot provide.
+- Do not call `brave-search` (`brave_web_search`, `brave_news_search`). Its monthly quota is exhausted and the server is set to `"enabled": false` in `~/.pi/agent/mcp.json`. Do not re-enable it or route around the restriction unless the user asks.
+- For web searches, documentation lookups, and current events, use `helium-browser` to search and read pages. Prefer it over ad-hoc HTTP scraping when a page needs JavaScript or a login session.
+- Use `chrome-devtools` when you need DevTools-level inspection, network traces, or console/performance debugging.
