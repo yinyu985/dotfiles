@@ -18,6 +18,7 @@ LINKS=(
   ".zprofile"                "$HOME/.zprofile"
   ".p10k.zsh"                "$HOME/.p10k.zsh"
   ".zsh_plugins.txt"         "$HOME/.zsh_plugins.txt"
+  ".tmux.conf"               "$HOME/.tmux.conf"
   ".hammerspoon"             "$HOME/.hammerspoon"
   "config/git/ignore"        "$HOME/.config/git/ignore"
   # 跨工具通用规则。目标可以是任意绝对路径，不限于 $HOME 顶层。

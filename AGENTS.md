@@ -24,6 +24,7 @@
 | `.zprofile` | zsh 登录配置（OrbStack 集成） |
 | `.p10k.zsh` | powerlevel10k 主题配置 |
 | `.zsh_plugins.txt` | antidote 插件清单 |
+| `.tmux.conf` | tmux 状态栏与鼠标配置 |
 | `~/.zsh_plugins.zsh` | **生成文件，不入库**：antidote 静态加载脚本，清单改动后首次启动自动重建 |
 | `.hammerspoon/` | Hammerspoon 配置（独立子目录，密钥由 `secrets.lua` 的 .gitignore 排除） |
 | `config/git/ignore` | git 全局忽略规则 |
