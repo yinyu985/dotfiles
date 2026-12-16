@@ -1,7 +1,9 @@
--- MiDial: 把小米/红米显示器的音量做成一个浮动滑块
+-- MiDial: 红米显示器音量与 Mac 息屏、亮屏联动
 --
--- 显示器那套 Android 系统自带 mi_connect 的 HTTP 接口，能直接读音量和发遥控器按键。
--- 这个脚本只走这条 HTTP 路径：不碰 ADB，不碰蓝牙，显示器掉线就退回后台重试。
+-- 媒体音量读取、直设、回读优先走 ADB。原厂 HTTP 负责备用读数和音量键。
+-- Hammerspoon 持有专用 ADB 子进程，不依赖终端启动的默认服务。
+-- 只连固定端口 5555，断开时重连一次。写入结果不确定时先读回音量，再按需用 HTTP 音量键。
+-- 息屏与亮屏只用 ADB。设备摘要保存在本机，未配置时只加载音量功能。
 --
 -- 用法：
 --   1. cp mi_dial.lua ~/.hammerspoon/
@@ -16,16 +18,38 @@
 local hs = hs
 local M = {}
 
--- 改这两行就行。HOST 是显示器在局域网里的地址，PORT 是它 HTTP 服务的端口。
 local HOST = "192.168.31.164"
 local PORT = 6095
 local BASE_URL = "http://" .. HOST .. ":" .. PORT
+local ADB = "/opt/homebrew/bin/adb"
+local SERIAL = HOST .. ":5555"
+-- 这个版本的 media_session 可能返回成功却不生效。仅对核对过的固件调用
+-- IAudioService.setStreamVolume(媒体流, 原始音量, 不弹窗, shell 自己的包名)。
+local BUILD = "xiaomi/beekeeper/beekeeper:14/UQ1A.240105.004.A1/OS3.0.109.0.UFFMAMN:user/release-keys"
+local CHECK_BUILD = '[ "$(getprop ro.build.fingerprint)" = "' .. BUILD .. '" ] || exit 64; '
+local GET_VOLUME = "cmd media_session volume --stream 3 --get"
+local SET_VOLUME = CHECK_BUILD .. 'service call audio 12 i32 3 i32 %d i32 0 s16 com.android.shell'
+local ADB_TIMEOUT = 1.5
+local ADB_COOLDOWN = 30
+local HTTP_TIMEOUT = 2
 local VERIFY_EVERY = 5
 local RETRY_SECONDS = 10
+local WAKE_DIR = os.getenv("HOME") .. "/Library/Application Support/Redmi27U/"
+local SOCKET_PATH = WAKE_DIR .. "midial-adb.sock"
+local SERVER_SOCKET = "localfilesystem:" .. SOCKET_PATH
+local DISPLAY_OFF_DELAY = 6
 
 local log = {}
 local function emit(level, fmt, ...)
-    print(string.format("-- [mi_dial] %-5s %s", level, string.format(fmt, ...)))
+    local line = string.format("-- [mi_dial] %-5s %s", level, string.format(fmt, ...))
+    print(line)
+    if level == "WAKE" then
+        local file = io.open(WAKE_DIR .. "wake.log", "a")
+        if file then
+            file:write(os.date("!%F %T +0000"), string.format(" unix_ms=%.0f ", hs.timer.secondsSinceEpoch() * 1000), line, "\n")
+            file:close()
+        end
+    end
 end
 function log:info(fmt, ...) emit("INFO", fmt, ...) end
 function log:warn(fmt, ...) emit("WARN", fmt, ...) end
@@ -50,6 +74,8 @@ local s = {
     stepsSinceRead = 0,
     sessionStarted = nil,
     keysSent = 0,
+    adbWrites = 0,
+    method = nil,
     lastDuration = nil,
     lastFinalError = nil,
     recoveries = 0,
@@ -57,7 +83,12 @@ local s = {
 
 local requestBusy = false
 local stopped = false
-local view, port, menu, retryTimer, pollTimer
+local view, port, menu, retryTimer, pollTimer, httpTimer
+local volumeJob = {}
+local retryDelay = RETRY_SECONDS
+local server
+local stopWake
+local adbRetryAt = 0
 local render, drive, readVolume
 
 local function clamp(n, lo, hi)
@@ -68,9 +99,13 @@ local function now()
     return hs.timer.absoluteTime() / 1000000000
 end
 
-local function decode(body)
-    local ok, value = pcall(hs.json.decode, body or "")
-    return ok and type(value) == "table" and value or nil
+local function httpResponse(code, body)
+    -- LuaSkin 在 pcall 捕获异常之前就会记录解码错误。
+    if code ~= 200 or type(body) ~= "string" or not body:match("^%s*{.*}%s*$") then return nil end
+    local ok, value = pcall(hs.json.decode, body)
+    if ok and type(value) == "table" and value.status == 0 and value.msg == "success" then
+        return value
+    end
 end
 
 local function percentFor(raw)
@@ -92,63 +127,89 @@ local function request(path, kind, callback)
     requestBusy = true
     s.request = kind
     render()
-    hs.http.asyncGet(BASE_URL .. path, { ["Cache-Control"] = "no-cache" }, function(code, body)
+    local timer
+    local function complete(code, body)
+        -- asyncGet 无取消接口，超时后的迟到回复不能结束下一次请求。
+        if stopped or httpTimer ~= timer then return end
+        timer:stop()
+        httpTimer = nil
         requestBusy = false
         s.request = nil
-        if stopped then return end
-        callback(tonumber(code) or -1, tostring(body or ""))
-    end)
+        callback(code, httpResponse(code, body))
+    end
+    timer = hs.timer.doAfter(HTTP_TIMEOUT, function() complete(-1) end)
+    httpTimer = timer
+    local ok = pcall(hs.http.asyncGet, BASE_URL .. path, { ["Cache-Control"] = "no-cache" }, complete)
+    if not ok then complete(-1) end
     return true
 end
 
 local function scheduleRetry()
     if stopped or retryTimer then return end
-    retryTimer = hs.timer.doAfter(RETRY_SECONDS, function()
+    retryTimer = hs.timer.doAfter(retryDelay, function()
         retryTimer = nil
         if not stopped and not requestBusy then readVolume("retry") end
     end)
+    retryDelay = math.min(retryDelay * 2, 60)
+end
+
+local function clearTarget()
+    s.target = nil
+    s.targetRaw = nil
+    s.adjusting = false
+    s.sessionStarted = nil
+    s.stepsSinceRead = 0
+end
+
+local function beginTarget()
+    stopRetry()
+    if s.sessionStarted then return end
+    s.sessionStarted = now()
+    s.keysSent = 0
+    s.adbWrites = 0
+    s.method = nil
 end
 
 local function markUnavailable()
     s.connected = false
-    s.adjusting = s.targetRaw ~= nil
+    s.readMethod = nil
+    -- 两路都不可用时，下次刷新直接尝试 ADB，不必等 HTTP 回退期结束。
+    adbRetryAt = 0
+    -- 重连只刷新读数，不能在几分钟后突然应用上一次拖动的音量。
+    clearTarget()
     s.error = "显示器暂不可达，正在后台重试"
     render()
     scheduleRetry()
 end
 
 local function finishTarget()
-    local wanted = s.targetRaw
     local elapsed = s.sessionStarted and (now() - s.sessionStarted) or 0
     s.lastDuration = elapsed
-    s.lastFinalError = wanted and s.actualRaw and math.abs(wanted - s.actualRaw) or nil
-    log:info("done target=%s actual=%s keys=%d sec=%.2f",
-        tostring(wanted), tostring(s.actualRaw), s.keysSent, elapsed)
-    s.target = nil
-    s.targetRaw = nil
-    s.adjusting = false
-    s.sessionStarted = nil
-    s.stepsSinceRead = 0
+    s.lastFinalError = math.abs(s.targetRaw - s.actualRaw)
+    log:info("done volume=%d adb=%d keys=%d ms=%.0f", s.actualRaw, s.adbWrites, s.keysSent, elapsed * 1000)
+    clearTarget()
     s.error = nil
     render()
 end
 
-local function handleRead(code, body)
-    local root = decode(body)
-    local data = root and root.data
-    local raw = data and tonumber(data.volume)
-    local maximum = data and tonumber(data.maxVolume)
-    local valid = code == 200 and root and root.status == 0 and root.msg == "success"
-        and raw and maximum and maximum >= 1
+local function fallback(reason)
+    adbRetryAt = now() + ADB_COOLDOWN
+    s.method = "http"
+    if s.connected or retryDelay == RETRY_SECONDS then log:warn("fallback=http reason=%s", reason) end
+end
 
-    if not valid then
-        markUnavailable()
-        return
-    end
+local function validVolume(raw, maximum)
+    return raw and maximum and math.tointeger(raw) and math.tointeger(maximum)
+        and maximum > 0 and raw >= 0 and raw <= maximum
+end
 
+local function handleRead(raw, maximum, written, method)
     local wasDisconnected = not s.connected
+    local unchanged = s.stepsSinceRead > 0 and raw == s.actualRaw
     stopRetry()
+    retryDelay = RETRY_SECONDS
     s.connected = true
+    s.readMethod = method
     s.max = math.floor(maximum)
     s.actualRaw = clamp(raw, 0, s.max)
     s.estimatedRaw = s.actualRaw
@@ -157,35 +218,206 @@ local function handleRead(code, body)
     s.error = nil
     if wasDisconnected then
         s.recoveries = s.recoveries + 1
-        log:info("connected volume=%d max=%d", s.actualRaw, s.max)
+        log:info("connected volume=%d max=%d via=%s", s.actualRaw, s.max, method)
     end
 
     if s.target ~= nil and s.targetRaw == nil then s.targetRaw = rawFor(s.target) end
     if s.targetRaw ~= nil then
         s.targetRaw = clamp(s.targetRaw, 0, s.max)
         s.target = percentFor(s.targetRaw)
-        if s.actualRaw == s.targetRaw then finishTarget() else drive() end
+        if s.actualRaw == s.targetRaw then
+            finishTarget()
+        elseif unchanged then
+            clearTarget()
+            s.error = "音量未变化，已停止发送按键"
+            render()
+        else
+            if written and s.actualRaw ~= written then
+                fallback("mismatch")
+                -- ADB 可能暂时读到写入前的值，发第一颗音量键前用备用接口核实。
+                if method == "adb" then return readVolume("mismatch") end
+            end
+            drive()
+        end
     else
         s.adjusting = false
         render()
     end
 end
 
-readVolume = function()
-    if stopped or requestBusy then return false end
-    return request("/controller?action=getvolume", "read", function(code, body)
-        handleRead(code, body)
+-- 唤醒和音量各自串行，互不取消。清空引用后再终止，忽略迟到的回调。
+local function cancel(job)
+    if job.timer then job.timer:stop(); job.timer = nil end
+    local task = job.task
+    job.task = nil
+    if task and task:isRunning() then task:terminate() end
+end
+
+-- macOS 会把局域网访问归到启动 ADB 的应用。所有客户端都显式指定本机套接字。
+local function adbTask(args, callback)
+    local task = hs.task.new(ADB, callback, { "-L", SERVER_SOCKET, table.unpack(args) })
+    if not task then return end
+    local env = task:environment()
+    env.ADB_SERVER_SOCKET, env.ANDROID_ADB_SERVER_ADDRESS, env.ANDROID_ADB_SERVER_PORT = nil, nil, nil
+    env.ADB_MDNS, env.ADB_USB, env.ADB_EMU = "0", "0", "0"
+    if task:setEnvironment(env) then return task end
+end
+
+local function ensureServer()
+    if server and server:isRunning() then return true end
+    if hs.fs.attributes(ADB, "mode") ~= "file" then return false end
+    if not hs.fs.attributes(WAKE_DIR) and not hs.fs.mkdir(WAKE_DIR) then return false end
+    -- SIGTERM 后旧套接字可能还在。客户端误判就绪会抢先派生第二个服务。
+    local mode = hs.fs.symlinkAttributes(SOCKET_PATH, "mode")
+    if mode and (mode ~= "socket" or not os.remove(SOCKET_PATH)) then
+        log:warn("server=socket_unavailable")
+        return false
+    end
+    local task
+    task = adbTask({"server", "nodaemon"}, function(code)
+        if server ~= task then return end
+        server = nil
+        if not stopped then log:warn("server=exit code=%d", code) end
+    end)
+    if not task then return false end
+    -- 持续排空后台进程的输出，避免管道填满后阻塞。
+    task:setStreamingCallback(function() return true end)
+    server = task
+    if task:start() then return true end
+    server = nil
+    return false
+end
+
+local function launch(job, bin, args, timeout, done, stillValid)
+    local task
+    local function complete(code, stdout, stderr)
+        if stopped or job.task ~= task then return end
+        cancel(job)
+        -- dumpsys 成功时也可能向 stderr 写警告。只有失败时才合并诊断信息以识别断线。
+        local reply = stdout or ""
+        if code ~= 0 then reply = reply .. (stderr or "") end
+        done(code, reply)
+    end
+    local function start()
+        if bin == ADB then task = adbTask(args, complete)
+        else task = hs.task.new(bin, complete, args) end
+        job.task = task
+        if not task then complete(-1); return end
+        if timeout then job.timer = hs.timer.doAfter(timeout, function() complete(-2) end) end
+        if not task:start() then complete(-1) end
+    end
+    if bin ~= ADB then return start() end
+    if not ensureServer() then return done(-1, "") end
+    -- 只在子进程启动时短暂等待它创建套接字。
+    local function ready(left)
+        if stopped then return end
+        if not server or not server:isRunning() then return done(-1, "") end
+        if hs.fs.attributes(SOCKET_PATH, "mode") == "socket" then
+            if left < 20 and stillValid and not stillValid() then return done(-3, "") end
+            return start()
+        end
+        if left == 0 then return done(-2, "") end
+        job.timer = hs.timer.doAfter(0.05, function()
+            job.timer = nil
+            ready(left - 1)
+        end)
+    end
+    ready(20)
+end
+
+local function runADB(kind, args, done, timeout)
+    requestBusy = true
+    s.request = kind
+    render()
+    launch(volumeJob, ADB, args, timeout or ADB_TIMEOUT, function(code, output)
+        requestBusy = false
+        s.request = nil
+        done(code, output)
     end)
 end
 
-local function handleKey(code, body, direction)
-    local root = decode(body)
-    local applied = code == 200 and root and root.status == 0 and root.msg == "success"
-    if not applied then
+local function offline(output)
+    return output:find("device '" .. SERIAL .. "' not found", 1, true)
+        or output:find("device offline", 1, true)
+end
+
+local function connected(code, reply)
+    local response = reply:match("^%s*(.-)%s*$")
+    return code == 0 and (response == "connected to " .. SERIAL
+        or response == "already connected to " .. SERIAL)
+end
+
+local function preferADB()
+    return now() >= adbRetryAt and hs.fs.attributes(ADB, "mode") == "file"
+end
+
+readVolume = function(_, written)
+    if stopped or requestBusy then return false end
+    local function readHTTP()
+        return request("/controller?action=getvolume", "read", function(_, root)
+            local data = root and type(root.data) == "table" and root.data
+            local raw = data and tonumber(data.volume)
+            local maximum = data and tonumber(data.maxVolume)
+            if not validVolume(raw, maximum) then return markUnavailable() end
+            handleRead(raw, maximum, written, "http")
+        end)
+    end
+    if not preferADB() or (s.adjusting and s.method == "http") then return readHTTP() end
+
+    local function readADB(canConnect)
+        runADB("read", {"-s", SERIAL, "shell", GET_VOLUME}, function(code, output)
+            if code == 0 then
+                local value, limit = output:match("volume is (%d+) in range %[0%.%.(%d+)%]%s*$")
+                local raw, maximum = tonumber(value), tonumber(limit)
+                if validVolume(raw, maximum) then return handleRead(raw, maximum, written, "adb") end
+            elseif canConnect and offline(output) then
+                return runADB("connect", {"connect", SERIAL}, function(status, reply)
+                    if connected(status, reply) then return readADB(false) end
+                    fallback("connect")
+                    readHTTP()
+                end)
+            end
+            fallback(code == 0 and "volume-format" or "read")
+            readHTTP()
+        end)
+    end
+    readADB(true)
+    return true
+end
+
+local function writeVolume(canConnect)
+    local raw = s.targetRaw
+    s.method = "adb"
+    s.adbWrites = s.adbWrites + 1
+    runADB("adb", { "-s", SERIAL, "shell", string.format(SET_VOLUME, raw) }, function(code, output)
+        if code == 0 then
+            -- shell 返回成功也要检查真实音量，再处理期间积累的最新目标。
+            readVolume("verify", raw)
+            return
+        end
+        if canConnect and s.targetRaw and offline(output) then
+            runADB("connect", { "connect", SERIAL }, function(status, reply)
+                if not s.targetRaw then
+                    readVolume("cancelled")
+                elseif connected(status, reply) then
+                    log:info("connected adb=%s", SERIAL)
+                    writeVolume(false)
+                else
+                    fallback("connect")
+                    readVolume("connect-failed")
+                end
+            end)
+            return
+        end
+        fallback(code == 64 and "firmware" or code == -2 and "timeout" or "adb")
+        readVolume("adb-uncertain")
+    end)
+end
+
+local function handleKey(code, root, direction)
+    if not root then
         log:warn("key uncertain dir=%d http=%s", direction, tostring(code))
-        s.error = "按键结果不确定，正在读取真实音量"
-        s.connected = false
-        render()
+        clearTarget()
         readVolume("key-uncertain")
         return
     end
@@ -216,25 +448,27 @@ drive = function()
         return
     end
 
+    if s.method ~= "http" and preferADB() then
+        writeVolume(true)
+        return
+    end
+
+    s.method = "http"
     local direction = delta > 0 and 1 or -1
     local key = direction > 0 and "volumeup" or "volumedown"
     s.adjusting = true
     s.error = nil
     render()
-    request("/controller?action=keyevent&keycode=" .. key, "key", function(code, body)
-        handleKey(code, body, direction)
+    request("/controller?action=keyevent&keycode=" .. key, "key", function(code, root)
+        handleKey(code, root, direction)
     end)
 end
 
 function M.setTarget(value)
     value = tonumber(value)
     if stopped or not value or value ~= value then return false end
-    stopRetry()
     value = clamp(value, 0, 100)
-    if not s.sessionStarted then
-        s.sessionStarted = now()
-        s.keysSent = 0
-    end
+    beginTarget()
     s.target = value
     s.targetRaw = rawFor(value)
     s.adjusting = true
@@ -255,10 +489,7 @@ function M.adjustStep(direction)
     end
     local base = s.targetRaw or s.estimatedRaw or s.actualRaw
     local raw = clamp(base + (direction > 0 and 1 or -1), 0, s.max)
-    if not s.sessionStarted then
-        s.sessionStarted = now()
-        s.keysSent = 0
-    end
+    beginTarget()
     s.targetRaw = raw
     s.target = percentFor(raw)
     s.adjusting = true
@@ -300,10 +531,7 @@ end
 
 function M.hide()
     s.visible = false
-    s.target = nil
-    s.targetRaw = nil
-    s.adjusting = false
-    s.sessionStarted = nil
+    clearTarget()
     stopRetry()
     if view then view:hide() end
     render()
@@ -356,10 +584,297 @@ function M.toggle()
     if s.visible then M.hide() else M.show() end
 end
 
+-- 在同一个 shell 里校验固件、设备和输入源，不发电源切换键。
+local function panelCommands(pin)
+    local identity = CHECK_BUILD .. [=[
+hash=$(getprop ro.serialno | sha256sum)
+[ "${hash%% *}" = "]=] .. pin .. [=[" ] || exit 65
+]=]
+    local player = [=[
+[ "$(settings get system current_source_for_tvplayer)" = 23 ] || { echo other_input; exit 0; }
+case "$(dumpsys activity activities | grep -E 'topResumedActivity=|mActivityComponent=' | sed -n '1p')" in
+    *com.xiaomi.mitv.tvplayer/.ExternalSourceActivity*) ;;
+    *) echo other_app; exit 0 ;;
+esac
+]=]
+    -- 两个电源调用都用 Android 自己的 uptime，不能用包含深睡时间的 /proc/uptime。
+    local powerState = [=[
+read_power() {
+    power=$(dumpsys power | grep -E 'mWakefulness=|mLastWakeTime=|mLastSleepTime=|mLastSleepReason=')
+}
+read_uptime() {
+    uptime=$(echo "$power" | awk -F '[=()]' '/mLast(Wake|Sleep)Time=[0-9]+ \([0-9]+ ms ago\)/ {printf "%.0f",$2+$3; exit}')
+    case "$uptime" in ''|0|*[!0-9]*) echo unknown_time; exit 0 ;; esac
+}
+sleep_id() {
+    case "$power" in *mLastSleepReason=sleep_button*) ;; *) return 1 ;; esac
+    last=$(echo "$power" | sed -n 's/^ *mLastSleepTime=\([0-9][0-9]*\) .*/\1/p')
+    [ -n "$last" ] || return 1
+    boot=$(cat /proc/sys/kernel/random/boot_id) || return 1
+    echo "$boot:$last"
+}
+]=]
+    -- 息屏后播放器会暂停。核对本次休眠后，按 HDMI 原因 8 唤醒。
+    -- 本机 PowerGroup 拒绝普通唤醒键的原因 6。109 固件的 IPowerManager.wakeUp 是事务 12。
+    local function wake(id)
+        local guard = player
+        if id then
+            guard = '[ "$(sleep_id)" = "' .. id .. '" ] || { echo sleep_changed; exit 0; }\n'
+        end
+        return identity .. powerState .. [=[
+read_power
+case "$power" in
+    *mWakefulness=Awake*) echo awake; exit 0 ;;
+    *mWakefulness=Asleep*|*mWakefulness=Dozing*) ;;
+    *) echo unknown; exit 0 ;;
+esac
+]=] .. guard .. [=[
+read_uptime
+service call power 12 i64 "$uptime" i32 8 s16 Redmi27U:HDMI1 s16 com.android.shell >/dev/null 2>&1 || exit 66
+for delay in 0 0.2 0.4; do
+    [ "$delay" = 0 ] || sleep "$delay"
+    read_power
+    case "$power" in *mWakefulness=Awake*) echo woke; exit 0 ;; esac
+done
+echo wake_unconfirmed
+]=]
+    end
+
+    -- 109 固件会把休眠键重定向到 STR。直接调用 IPowerManager.goToSleep(uptime, 6, 0)。
+    local sleep = identity .. player .. powerState .. [=[
+[ "$(settings get global mitv_power_state)" = usermode ] || { echo other_mode; exit 0; }
+case "$(dumpsys window | grep 'mCurrentFocus=' | sed -n '1p')" in
+    *com.xiaomi.mitv.tvplayer/com.xiaomi.mitv.tvplayer.ExternalSourceActivity*) ;;
+    *) echo other_focus; exit 0 ;;
+esac
+read_power
+case "$power" in
+    *mWakefulness=Awake*) ;;
+    *) echo not_awake; exit 0 ;;
+esac
+read_uptime
+service call power 13 i64 "$uptime" i32 6 i32 0 >/dev/null 2>&1
+for delay in 0 0.2 0.4; do
+    [ "$delay" = 0 ] || sleep "$delay"
+    read_power
+    case "$power" in
+        *mWakefulness=Asleep*|*mWakefulness=Dozing*)
+            id=$(sleep_id) || continue
+            if [ "${id##*:}" -ge "$uptime" ]; then echo "asleep $id"; exit 0; fi ;;
+    esac
+done
+echo sleep_unconfirmed
+]=]
+    return wake, sleep
+end
+
+local function installWake()
+    if not hs.caffeinate then return end
+    local file = io.open(WAKE_DIR .. "adb-device.sha256", "r")
+    local pin = file and file:read("l")
+    if file then file:close() end
+    if not pin or #pin ~= 64 or not pin:match("^[a-f0-9]+$") then
+        log:warn("wake=disabled reason=device_pin")
+        return
+    end
+    local wakeCommand, sleepCommand = panelCommands(pin)
+    local events, clock = hs.caffeinate.watcher, hs.timer.secondsSinceEpoch
+    local job, notify, history = {}, {}, {}
+    local slept, recheck, lastWake = nil, nil, -math.huge
+    local sleepTimer, sleepInFlight, wakeAfterSleep
+    local sleepRequested = false
+    local sleepId
+    local function screenState()
+        local ok, state = hs.osascript.javascript(
+            'ObjC.import("CoreGraphics"); $.CGDisplayIsAsleep($.CGMainDisplayID()) ? "dark" : "lit"')
+        return ok and state or "unknown"
+    end
+    local function syncPanel(source, start, sleeping)
+        local command = sleeping and sleepCommand or wakeCommand(sleepId)
+        local action = sleeping and "sleep" or "wake"
+        local delays = {0, 0.35, 0.8, 1.5, 2, 2.5, 3}
+        local attempt = 0
+        local function finish(result)
+            if sleeping then s.lastSleep = result else s.lastWake = result end
+            emit("WAKE", "action=%s result=%s retries=%d ms=%.0f", action, result, attempt, (clock() - start) * 1000)
+            if sleeping and wakeAfterSleep then
+                local nextWake = wakeAfterSleep
+                wakeAfterSleep = nil
+                nextWake()
+            end
+        end
+        local function valid()
+            local elapsed = clock() - start
+            return not stopped and (slept ~= nil) == sleeping and elapsed >= 0 and elapsed < 12
+        end
+        local send, reconnect
+        reconnect = function()
+            local delay = delays[attempt + 1]
+            if not delay or not valid() then return finish("offline") end
+            attempt = attempt + 1
+            job.timer = hs.timer.doAfter(delay, function()
+                job.timer = nil
+                if not valid() then return finish("expired") end
+                launch(job, ADB, {"connect", SERIAL}, ADB_TIMEOUT, function(code, reply)
+                    if connected(code, reply) then send() else reconnect() end
+                end)
+            end)
+        end
+        send = function()
+            if not valid() then return finish("expired") end
+            if sleeping then
+                if (source ~= "system_sleep" or attempt > 0) and screenState() ~= "dark" then
+                    return finish("mac_not_dark")
+                end
+                sleepInFlight = true
+                sleepRequested = true
+            elseif attempt > 0 and screenState() ~= "lit" then
+                return finish("mac_dark")
+            end
+            launch(job, ADB, {"-s", SERIAL, "shell", command}, 2.5, function(code, reply)
+                if sleeping then sleepInFlight = false end
+                if sleeping and code == 0 then
+                    local boot, stamp = reply:match("^%s*asleep ([0-9a-f%-]+):(%d+)%s*$")
+                    if boot and #boot == 36 then
+                        sleepId = boot .. ":" .. stamp
+                        return finish("asleep")
+                    end
+                end
+                if code == 0 then return finish(reply:match("^%s*([a-z_]+)%s*$") or "unconfirmed") end
+                -- 只重试明确没有传输连接的情况，超时后不能假定请求未送达。
+                if code == 1 and offline(reply) then return reconnect() end
+                finish(code == 64 and "firmware" or code == 65 and "device" or code == 66 and "wake_error"
+                    or code == -2 and "timeout" or code == -3 and "expired" or "error")
+            end, function()
+                return valid() and screenState() == (sleeping and "dark" or "lit")
+            end)
+        end
+        emit("WAKE", "action=%s event=%s adb=%s guard=%s", action, source, SERIAL, sleepId and "sleep" or "input")
+        send()
+    end
+    local function stopWaiting()
+        cancel(notify)
+        cancel(history)
+        if sleepTimer then sleepTimer:stop(); sleepTimer = nil end
+        if recheck then recheck:stop(); recheck = nil end
+    end
+    local function resume(source, start, step)
+        if stopped or not slept then return end
+        if recheck then recheck:stop(); recheck = nil end
+        -- 系统维护唤醒时屏幕可能一直是黑的。只在此次通知后短暂复查。
+        if source ~= "display" and screenState() ~= "lit" then
+            local delay = ({0.03, 0.07, 0.2, 0.5, 1, 1.7})[step + 1]
+            if delay then
+                recheck = hs.timer.doAfter(delay, function() resume(source, start, step + 1) end)
+            end
+            return
+        end
+        local duration = start - slept
+        slept = nil
+        stopWaiting()
+        -- 还在等待本地 ADB 就绪时，息屏命令尚未发出。
+        if sleepInFlight and not job.task then
+            cancel(job)
+            sleepInFlight, sleepRequested = false, false
+            return
+        end
+        if not sleepInFlight then cancel(job) end
+        if not sleepRequested and (duration < DISPLAY_OFF_DELAY or start - lastWake < 15) then return end
+        lastWake = start
+        sleepRequested = false
+        -- 息屏请求可能已经到达显示器。等它返回或超时，再确认是否需要亮屏。
+        if sleepInFlight then
+            wakeAfterSleep = function() syncPanel(source, start, false) end
+        else
+            syncPanel(source, start, false)
+        end
+    end
+    -- 漏掉息屏通知时，仅在亮屏事件后核对最近一对 off/on，避免把解锁当亮屏。
+    local function missedSleep(start)
+        if history.task or start - lastWake < 15 then return end
+        local query = [[/usr/bin/pmset -g log | /usr/bin/awk '/Display is turned (on|off)/{prev=last;last=$1" "$2" "$3" "$NF} END{print prev;print last}']]
+        launch(history, "/bin/sh", {"-c", query}, 2, function(code, text)
+            if code ~= 0 or slept then return end
+            local off, on = text:match("^([^\n]+) off\n([^\n]+) on%s*$")
+            local function timestamp(line)
+                local y,m,d,h,i,s,z = line:match("^(%d+)%-(%d+)%-(%d+) (%d+):(%d+):(%d+) ([+-]%d+)$")
+                if z ~= os.date("%z") then return end
+                return os.time({year=y, month=m, day=d, hour=h, min=i, sec=s})
+            end
+            if not on then return end
+            off, on = timestamp(off), timestamp(on)
+            if off and on and on - off >= DISPLAY_OFF_DELAY and start - on >= -2 and start - on < 12 then
+                slept = off
+                resume("history", start, 0)
+            end
+        end)
+    end
+    -- 只在息屏期间等待一次 powerd 通知。标准屏幕回调先到时立即释放等待进程。
+    local function waitForActivity()
+        launch(notify, "/usr/bin/notifyutil", {"-v", "-1", "com.apple.system.powermanagement.useractivity"},
+            nil, function(code, text)
+                if code ~= 0 or not slept then return end
+                if text:find(" 1 port", 1, true) then
+                    resume("powerd", clock(), 0)
+                elseif text:find(" 0 port", 1, true) then
+                    waitForActivity()
+                end
+            end)
+    end
+    local function sleep(source)
+        if not slept then
+            cancel(job)
+            stopWaiting()
+            sleepId = nil
+            sleepInFlight, sleepRequested, wakeAfterSleep = false, false, nil
+            slept = clock()
+            emit("WAKE", "event=sleep source=%s", source)
+            waitForActivity()
+        elseif source ~= "system_sleep" or sleepRequested then
+            return
+        end
+        -- 配置重载不触发息屏。整机将睡眠时不能指望 6 秒后的定时器还能运行。
+        if source == "system_sleep" then
+            if sleepTimer then sleepTimer:stop(); sleepTimer = nil end
+            syncPanel(source, clock(), true)
+        elseif source == "display_sleep" then
+            local start = slept
+            sleepTimer = hs.timer.doAfter(DISPLAY_OFF_DELAY, function()
+                sleepTimer = nil
+                if not stopped and slept == start then syncPanel(source, start, true) end
+            end)
+        end
+    end
+    local observer = events.new(function(event)
+        if stopped then return end
+        if event == events.screensDidSleep then sleep("display_sleep")
+        elseif event == events.systemWillSleep then sleep("system_sleep")
+        elseif event == events.screensDidWake then
+            if slept then resume("display", clock(), 0) else missedSleep(clock()) end
+        elseif event == events.systemDidWake then resume("system", clock(), 0) end
+    end)
+    observer:start()
+    local initial = screenState()
+    if initial == "dark" then sleep("initial") end
+    emit("WAKE", "listener=ready display=%s delay=%ds wake=hdmi adb=%s", initial, DISPLAY_OFF_DELAY, SERIAL)
+    return function()
+        observer:stop()
+        stopWaiting()
+        cancel(job)
+    end
+end
+
 function M.status()
     return {
         host = HOST,
+        adbEndpoint = SERIAL,
+        adbServerRunning = server ~= nil and server:isRunning(),
+        adbSocket = SERVER_SOCKET,
+        wakeEnabled = stopWake ~= nil,
+        lastWake = s.lastWake,
+        lastSleep = s.lastSleep,
         connected = s.connected,
+        readMethod = s.readMethod,
         actual = s.actual,
         actualRaw = s.actualRaw,
         max = s.max,
@@ -369,14 +884,28 @@ function M.status()
         request = s.request,
         error = s.error,
         keysSent = s.keysSent,
+        adbWrites = s.adbWrites,
+        method = s.method,
         lastDuration = s.lastDuration,
         lastFinalError = s.lastFinalError,
         recoveries = s.recoveries,
     }
 end
 
+local previousShutdown = hs.shutdownCallback
+local function shutdown()
+    M.stop()
+    if previousShutdown then previousShutdown() end
+end
 function M.stop()
+    if stopped then return end
     stopped = true
+    if hs.shutdownCallback == shutdown then hs.shutdownCallback = previousShutdown end
+    if stopWake then stopWake(); stopWake = nil end
+    cancel(volumeJob)
+    if httpTimer then httpTimer:stop(); httpTimer = nil end
+    if server and server:isRunning() then server:terminate() end
+    server = nil
     stopRetry()
     if pollTimer then pollTimer:stop(); pollTimer = nil end
     s.target = nil
@@ -403,6 +932,13 @@ pollTimer = hs.timer.doEvery(5, function()
     if s.targetRaw ~= nil then drive()
     elseif not s.connected or s.visible then readVolume("poll") end
 end)
-readVolume("startup")
-log:info("ready host=%s port=%d mode=6095", HOST, PORT)
+hs.shutdownCallback = shutdown
+stopWake = installWake()
+-- 等专用服务完成连接再发首次查询，避免重载瞬间误判离线。
+runADB("connect", {"connect", SERIAL}, function(code, reply)
+    if connected(code, reply) then log:info("connected adb=%s", SERIAL)
+    else fallback("startup") end
+    readVolume("startup")
+end, 3)
+log:info("ready adb=%s http=%d", SERIAL, PORT)
 return M
