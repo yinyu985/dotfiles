@@ -36,6 +36,11 @@ if ! (( $+functions[compdef] )); then
   compinit -C  # -C 跳过过期检查，更快
 fi
 
+# Cloudflare CLI 补全（cf 自己生成，脚本首行是 #compdef，必须在 compinit 之后 source）
+if [[ -r "$HOME/Library/Preferences/cloudflare/completions/cf.zsh" ]]; then
+  source "$HOME/Library/Preferences/cloudflare/completions/cf.zsh"
+fi
+
 # ---------------------------------------------------------------------------
 # Antidote 插件管理器（brew 安装：brew install antidote）
 #   已装 → 直接用；没装但 brew 在 → 自动装一次（每个配置只试一次）；
@@ -153,6 +158,10 @@ alias vi='vim'
 alias d='diff -u --color=auto'
 alias python='python3'
 alias p='pi'
+
+# 终端看 Markdown：glow 会自动猜主题，用 -p 走 pager 以便上下翻页
+# 用法：md README.md / md -s dark README.md（强制深色）
+alias md='glow -p -w "$COLUMNS"'
 
 # Git 别名
 alias ga='git add'
