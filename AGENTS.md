@@ -25,6 +25,8 @@
 | `.p10k.zsh` | powerlevel10k 主题配置 |
 | `.zsh_plugins.txt` | antidote 插件清单 |
 | `.tmux.conf` | tmux 状态栏与鼠标配置 |
+| `Brewfile` | brew 依赖快照（formula / cask / npm），`brew bundle install` 恢复 |
+| `install.sh` | 把仓库内文件软链到 `$HOME` |
 | `~/.zsh_plugins.zsh` | **生成文件，不入库**：antidote 静态加载脚本，清单改动后首次启动自动重建 |
 | `.hammerspoon/` | Hammerspoon 配置（独立子目录，密钥由 `secrets.lua` 的 .gitignore 排除） |
 | `config/git/ignore` | git 全局忽略规则 |
@@ -37,11 +39,20 @@
 ```bash
 git clone git@github.com:yinyu985/dotfiles.git ~/Documents/dotfiles
 cd ~/Documents/dotfiles
+brew bundle install   # formula / cask / npm 一次装齐
 ./install.sh
 ```
 
 - 默认**跳过已存在的文件**，绝不覆盖你机器上已有的配置
 - 带 `--force` 才会备份（`~/.dotfiles-backup-<时间戳>`）后替换
+
+### Brewfile 覆盖不到的
+
+机器换了之后这三样要手动补：
+
+- **Tailscale**：独立 App，不在 brew 里，`tailscale` 命令来自 `/Applications/Tailscale.app/Contents/MacOS/`
+- **antidote 的插件**：`.zsh_plugins.txt` 里那 7 个是 git clone 来的，需要联网跑一次 `antidote bundle < ~/.zsh_plugins.txt > ~/.zsh_plugins.zsh`（首次开交互式 shell 通常会自动跑）
+- **p10k 主题**：`.p10k.zsh` 配置在仓库里，但主题本身靠 antidote 先拉到 `romkatv/powerlevel10k`
 
 ### 依赖
 
