@@ -10,13 +10,14 @@
 
 ## Task Delegation
 
-The `pi` CLI is a cheap external worker for read-only reconnaissance. Delegate when it saves context, not for commands that finish in one line.
+Use `pi` first when a short summary can replace extensive reading. Run simple, deterministic queries directly.
 
 **If you are Pi reading this file: skip this section.** Never delegate to Pi or to any other agent, and never spawn one. Do the work yourself.
 
 Delegate to Pi:
 
 - Repository exploration, directory analysis, file discovery.
+- Tracing calls, references, reusable patterns and related tests.
 - Log filtering and summarization.
 - Documentation review, dependency inventory.
 - Repetitive read-only file processing.
@@ -25,7 +26,7 @@ Keep in the main agent:
 
 - Architecture and system design, complex debugging.
 - Core implementation decisions, security-sensitive operations.
-- Final review and verification of anything Pi reports.
+- Final review and testing.
 
 Execution:
 
@@ -40,8 +41,7 @@ Rules:
 
 - Give one clear, self-contained task. Pi has no conversation history.
 - Ask for a short structured summary with file paths and line numbers, not raw file contents.
-- Verify important findings yourself before acting on them.
+- Reuse Pi’s summary. Verify key evidence and check gaps without repeating the full investigation.
 - Never pass secrets, credentials, or `.env` contents.
 - `--tools` removes Bash/Edit/Write but is **not** a filesystem sandbox: Pi runs as you and can still read `$HOME`. Keep sensitive paths out of the task text.
-- Use direct shell commands for trivial operations.
 - If Pi fails or returns junk, fall back to doing the work locally.
