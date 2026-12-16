@@ -334,7 +334,7 @@ ig() {
 # 开发环境
 # ---------------------------------------------------------------------------
 
-# Go（已卸载 Go 工具链，GOPATH/PATH 配置移除）
+# Go（brew 装的官方工具链，不设 GOPATH/PATH，走默认配置）
 # export GOPROXY=https://proxy.golang.org,direct
 # export GOPATH=$HOME/go
 # export PATH="$GOPATH/bin:$PATH"
