@@ -1,5 +1,14 @@
 # Agent 约束
 
+## 新机器初始化
+
+仓库不带这两个产物，clone 后要手动补：
+
+- `ocr/apple/visionocr`：跑 `ocr/apple/build.sh` 编译（需要 Xcode Command Line Tools）
+- `ocr/remote/secrets.lua`：从 `secrets.example.lua` 复制，只填自己用的 provider
+
+两者都在 `.gitignore` 里。缺了不影响 Hammerspoon 启动，只是 OCR 快捷键按下去报失败。
+
 ## 日志格式
 
 所有 Lua 脚本的日志输出必须通过统一的 logger，禁止直接调用 `print()`（init.lua 中的重载分隔线除外）。
