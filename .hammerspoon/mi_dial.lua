@@ -38,11 +38,13 @@ local WAKE_DIR = os.getenv("HOME") .. "/Library/Application Support/Redmi27U/"
 local SOCKET_PATH = WAKE_DIR .. "midial-adb.sock"
 local SERVER_SOCKET = "localfilesystem:" .. SOCKET_PATH
 local DISPLAY_OFF_DELAY = 6
+local DARK_CHECK_INTERVAL = 15
+local HDMI_CHECK_INTERVAL = 12
 
 local log = {}
 local function emit(level, fmt, ...)
     local line = string.format("-- [mi_dial] %-5s %s", level, string.format(fmt, ...))
-    print(line)
+    hs.printf("%s", line:sub(1, 100))
     if level == "WAKE" then
         local file = io.open(WAKE_DIR .. "wake.log", "a")
         if file then
@@ -590,13 +592,32 @@ local function panelCommands(pin)
 hash=$(getprop ro.serialno | sha256sum)
 [ "${hash%% *}" = "]=] .. pin .. [=[" ] || exit 65
 ]=]
-    local player = [=[
-[ "$(settings get system current_source_for_tvplayer)" = 23 ] || { echo other_input; exit 0; }
+    -- 固件可能保留上次的源编号。要求实际 TV 主会话唯一且与所检查的端口一致。
+    local tvSession = [=[
+tv=$(dumpsys tv_input) || { echo tv_unknown; exit 0; }
+input=$(echo "$tv" | awk '/^[ ]*inputId:/ {print $2}')
+case "$input" in
+    com.mediatek.tvinput/.hdmi.HDMIInputService/HW5)
+        if [ "$want_source" = auto ]; then want_source=23; fi
+        [ "$want_source" = 23 ] || { echo hdmi_one; exit 0; } ;;
+    com.mediatek.tvinput/.hdmi.HDMIInputService/HW6)
+        if [ "$want_source" = auto ]; then want_source=24; fi
+        [ "$want_source" = 24 ] || { echo hdmi_two; exit 0; } ;;
+    *) echo tv_unknown; exit 0 ;;
+esac
+token=$(echo "$tv" | awk '/^[ ]*sessionToken:/ {print $2}')
+main=$(echo "$tv" | awk '/^[ ]*mainSessionToken:/ {print $2}')
+[ -n "$token" ] && [ "$token" != null ] && [ "$token" = "$main" ] || { echo switching; exit 0; }
+]=]
+    local session = "want_source=23\n" .. tvSession
+    local foreground = [=[
+[ "$(settings get system current_source_for_tvplayer)" = "$want_source" ] || { echo other_input; exit 0; }
 case "$(dumpsys activity activities | grep -E 'topResumedActivity=|mActivityComponent=' | sed -n '1p')" in
     *com.xiaomi.mitv.tvplayer/.ExternalSourceActivity*) ;;
     *) echo other_app; exit 0 ;;
 esac
 ]=]
+    local player = session .. foreground
     -- 两个电源调用都用 Android 自己的 uptime，不能用包含深睡时间的 /proc/uptime。
     local powerState = [=[
 read_power() {
@@ -616,9 +637,27 @@ sleep_id() {
 ]=]
     -- 息屏后播放器会暂停。核对本次休眠后，按 HDMI 原因 8 唤醒。
     -- 本机 PowerGroup 拒绝普通唤醒键的原因 6。109 固件的 IPowerManager.wakeUp 是事务 12。
-    local function wake(id)
+    -- 手动息屏会释放 TV 会话。仅在音响模式下允许没有会话，且须确认最后输入是 Mac。
+    local manualGuard = [=[
+[ "$(getprop persist.sys.system_str)" != 1 ] || { echo standby; exit 0; }
+[ "$(settings get global mitv.tvplayer.hdmi.last.source)" = 23 ] &&
+    [ "$(settings get system current_source_for_tvplayer)" = 23 ] || { echo other_input; exit 0; }
+tv=$(dumpsys tv_input) || { echo tv_unknown; exit 0; }
+input=$(echo "$tv" | awk '/^[ ]*inputId:/ {print $2}')
+case "$input" in
+    '') [ "$(echo "$tv" | awk '/^[ ]*mainSessionToken:/ {print $2}')" = null ] ||
+        { echo switching; exit 0; } ;;
+    com.mediatek.tvinput/.hdmi.HDMIInputService/HW5) ;;
+    *) echo other_input; exit 0 ;;
+esac
+read_power
+case "$power" in *mWakefulness=Asleep*) ;; *) echo changed; exit 0 ;; esac
+]=]
+    local function wake(id, manual)
         local guard = player
-        if id then
+        if manual then
+            guard = "echo other_mode; exit 0\n"
+        elseif id then
             guard = '[ "$(sleep_id)" = "' .. id .. '" ] || { echo sleep_changed; exit 0; }\n'
         end
         return identity .. powerState .. [=[
@@ -628,7 +667,9 @@ case "$power" in
     *mWakefulness=Asleep*|*mWakefulness=Dozing*) ;;
     *) echo unknown; exit 0 ;;
 esac
-]=] .. guard .. [=[
+if [ "$(settings get global mitv_power_state)" = xiaoai_mode ]; then
+]=] .. manualGuard .. "else\n" .. guard .. [=[
+fi
 read_uptime
 service call power 12 i64 "$uptime" i32 8 s16 Redmi27U:HDMI1 s16 com.android.shell >/dev/null 2>&1 || exit 66
 for delay in 0 0.2 0.4; do
@@ -640,18 +681,34 @@ echo wake_unconfirmed
 ]=]
     end
 
-    -- 109 固件会把休眠键重定向到 STR。直接调用 IPowerManager.goToSleep(uptime, 6, 0)。
-    local sleep = identity .. player .. powerState .. [=[
-[ "$(settings get global mitv_power_state)" = usermode ] || { echo other_mode; exit 0; }
-case "$(dumpsys window | grep 'mCurrentFocus=' | sed -n '1p')" in
-    *com.xiaomi.mitv.tvplayer/com.xiaomi.mitv.tvplayer.ExternalSourceActivity*) ;;
-    *) echo other_focus; exit 0 ;;
+    -- 109 固件从搜索页出现时开始倒计时。monitor_count_down_time 单位为秒，设 0 会立即触发 STR。
+    -- 独立巡检须确认搜索页可见。正常视频时该控件也存在，但为 GONE。
+    local noSignal = [=[
+view=$(dumpsys activity com.xiaomi.mitv.tvplayer/.ExternalSourceActivity |
+    awk '/\.SearchingView\{/ && /app:id\/source_tv_searching}/ {print substr($2,1,2)}')
+case "$view" in
+    V.) ;;
+    G.|I.) echo video; exit 0 ;;
+    *) echo view_unknown; exit 0 ;;
 esac
+]=]
+    local awake = [=[
 read_power
 case "$power" in
     *mWakefulness=Awake*) ;;
     *) echo not_awake; exit 0 ;;
 esac
+]=]
+    local probe = identity .. powerState .. awake .. session .. noSignal .. "echo searching\n"
+    local focus = [=[
+[ "$(settings get global mitv_power_state)" = usermode ] || { echo other_mode; exit 0; }
+case "$(dumpsys window | grep 'mCurrentFocus=' | sed -n '1p')" in
+    *com.xiaomi.mitv.tvplayer/com.xiaomi.mitv.tvplayer.ExternalSourceActivity*) ;;
+    *) echo other_focus; exit 0 ;;
+esac
+]=]
+    -- 109 固件会把休眠键重定向到 STR。直接调用 IPowerManager.goToSleep(uptime, 6, 0)。
+    local standby = [=[
 read_uptime
 service call power 13 i64 "$uptime" i32 6 i32 0 >/dev/null 2>&1
 for delay in 0 0.2 0.4; do
@@ -665,7 +722,36 @@ for delay in 0 0.2 0.4; do
 done
 echo sleep_unconfirmed
 ]=]
-    return wake, sleep
+    -- Mac 已连续黑屏 6 秒时，HDMI 1 搜索页可能尚未出现。后续巡检仍须确认无信号。
+    local sleepGuard = identity .. player .. powerState .. focus
+    local displaySleep = sleepGuard .. awake .. standby
+    local sleep = sleepGuard .. noSignal .. awake .. standby
+    -- 两个端口都可能在 Mac 没有发息屏通知时丢信号。确认时锁定端口、会话和亮屏时间。
+    local getLastWake = [=[
+last_wake=$(echo "$power" | sed -n 's/^ *mLastWakeTime=\([0-9][0-9]*\) .*/\1/p')
+case "$last_wake" in ''|*[!0-9]*) echo unknown_time; exit 0 ;; esac
+]=]
+    local function hdmiCommand(key, both)
+        local source = both and "auto" or "24"
+        if key then
+            source = key:match("^23:") and "23" or "24"
+            key = key:gsub("^23:", "")
+            assert(key:match("^android%.os%.Binder@%x+:%d+$"))
+        end
+        local check = identity .. "want_source=" .. source .. "\n" .. tvSession .. noSignal ..
+            foreground .. focus .. powerState .. awake .. getLastWake
+        if not key then
+            return check .. [=[
+prefix=""
+if [ "$want_source" = 23 ]; then prefix="23:"; fi
+echo "searching $prefix$token:$last_wake"
+]=]
+        end
+        return check .. tvSession .. noSignal .. awake .. getLastWake ..
+            '[ "$token:$last_wake" = "' .. key .. '" ] || { echo switching; exit 0; }\n' ..
+            standby
+    end
+    return wake, sleep, probe, hdmiCommand, displaySleep
 end
 
 local function installWake()
@@ -677,30 +763,48 @@ local function installWake()
         log:warn("wake=disabled reason=device_pin")
         return
     end
-    local wakeCommand, sleepCommand = panelCommands(pin)
+    local wakeCommand, sleepCommand, probeCommand, hdmiCommand, displaySleep = panelCommands(pin)
     local events, clock = hs.caffeinate.watcher, hs.timer.secondsSinceEpoch
     local job, notify, history = {}, {}, {}
     local slept, recheck, lastWake = nil, nil, -math.huge
     local sleepTimer, sleepInFlight, wakeAfterSleep
     local sleepRequested = false
-    local sleepId
+    local sleepId, hdmiSleepId, hdmiSending, wakePending
+    local watch, lastProbe = {}, nil
+    local watchDark
     local function screenState()
         local ok, state = hs.osascript.javascript(
             'ObjC.import("CoreGraphics"); $.CGDisplayIsAsleep($.CGMainDisplayID()) ? "dark" : "lit"')
         return ok and state or "unknown"
     end
     local function syncPanel(source, start, sleeping)
-        local command = sleeping and sleepCommand or wakeCommand(sleepId)
+        if hdmiSending and not sleeping then
+            wakePending = source
+            return
+        end
+        local manual = source == "hid"
+        local command
+        if sleeping then
+            command = source == "display_sleep" and displaySleep or sleepCommand
+        else
+            command = wakeCommand(hdmiSleepId or sleepId, manual and not hdmiSleepId)
+        end
         local action = sleeping and "sleep" or "wake"
         local delays = {0, 0.35, 0.8, 1.5, 2, 2.5, 3}
         local attempt = 0
         local function finish(result)
+            if not sleeping and (result == "woke" or result == "awake" or result == "sleep_changed") then
+                hdmiSleepId = nil
+            end
+            if manual and result == "awake" then return end
             if sleeping then s.lastSleep = result else s.lastWake = result end
             emit("WAKE", "action=%s result=%s retries=%d ms=%.0f", action, result, attempt, (clock() - start) * 1000)
             if sleeping and wakeAfterSleep then
                 local nextWake = wakeAfterSleep
                 wakeAfterSleep = nil
                 nextWake()
+            elseif sleeping and slept and result ~= "firmware" and result ~= "device" then
+                watchDark()
             end
         end
         local function valid()
@@ -737,6 +841,7 @@ local function installWake()
                     local boot, stamp = reply:match("^%s*asleep ([0-9a-f%-]+):(%d+)%s*$")
                     if boot and #boot == 36 then
                         sleepId = boot .. ":" .. stamp
+                        hdmiSleepId = nil
                         return finish("asleep")
                     end
                 end
@@ -749,10 +854,49 @@ local function installWake()
                 return valid() and screenState() == (sleeping and "dark" or "lit")
             end)
         end
-        emit("WAKE", "action=%s event=%s adb=%s guard=%s", action, source, SERIAL, sleepId and "sleep" or "input")
+        if not manual then
+            emit("WAKE", "action=%s event=%s adb=%s guard=%s", action, source, SERIAL,
+                (hdmiSleepId or sleepId) and "sleep" or "input")
+        end
         send()
     end
+    -- Mac 持续息屏时，红米仍可能被遥控器唤醒去玩游戏，再切回无信号的 Mac。
+    -- 只读探测与电源命令分开，搜索页持续出现才重新核对全部条件。
+    watchDark = function()
+        local start = slept
+        local function valid() return not stopped and slept == start and start ~= nil end
+        local function check()
+            watch.timer = nil
+            if not valid() then return end
+            launch(watch, ADB, {"-s", SERIAL, "shell", probeCommand}, 2.5, function(code, reply)
+                if not valid() or code == 64 or code == 65 then return end
+                local state = code == 0 and reply:match("^%s*([a-z_]+)%s*$") or "unavailable"
+                if state ~= lastProbe then
+                    emit("WAKE", "event=dark_check result=%s", state)
+                    lastProbe = state
+                end
+                if state == "searching" then
+                    watch.timer = hs.timer.doAfter(DISPLAY_OFF_DELAY, function()
+                        watch.timer = nil
+                        if valid() and screenState() == "dark" then
+                            sleepId = nil
+                            syncPanel("no_signal", clock(), true)
+                        end
+                    end)
+                elseif code == 1 and offline(reply) then
+                    launch(watch, ADB, {"connect", SERIAL}, ADB_TIMEOUT, function()
+                        if valid() then watchDark() end
+                    end, valid)
+                else
+                    watchDark()
+                end
+            end, valid)
+        end
+        watch.timer = hs.timer.doAfter(DARK_CHECK_INTERVAL, check)
+    end
     local function stopWaiting()
+        cancel(watch)
+        lastProbe = nil
         cancel(notify)
         cancel(history)
         if sleepTimer then sleepTimer:stop(); sleepTimer = nil end
@@ -833,8 +977,10 @@ local function installWake()
         elseif source ~= "system_sleep" or sleepRequested then
             return
         end
-        -- 配置重载不触发息屏。整机将睡眠时不能指望 6 秒后的定时器还能运行。
-        if source == "system_sleep" then
+        -- 重载时若 Mac 已黑屏，先恢复只读检查，避免错过之前的息屏事件。
+        if source == "initial" then
+            watchDark()
+        elseif source == "system_sleep" then
             if sleepTimer then sleepTimer:stop(); sleepTimer = nil end
             syncPanel(source, clock(), true)
         elseif source == "display_sleep" then
@@ -854,11 +1000,88 @@ local function installWake()
         elseif event == events.systemDidWake then resume("system", clock(), 0) end
     end)
     observer:start()
+    -- Mac 已息屏时 HDMI 1 有独立检测，避免两路同时请求息屏。
+    local sw, swKey, swSince, swLast, swState = {}
+    local function resetSamples()
+        swKey, swSince, swLast = nil, nil, nil
+    end
+    local hdmiTimer = hs.timer.doEvery(HDMI_CHECK_INTERVAL, function()
+        if stopped or sw.task or sw.timer or sleepInFlight then return resetSamples() end
+        local start = clock()
+        if swLast and math.abs(start - swLast - HDMI_CHECK_INTERVAL) > 3 then resetSamples() end
+        local key = swSince and start - swSince >= 2 * HDMI_CHECK_INTERVAL - 3 and swKey or nil
+        if key and (job.task or job.timer) then return resetSamples() end
+        if slept and swKey and swKey:match("^23:") then return resetSamples() end
+        hdmiSending = key ~= nil
+        if key then
+            emit("WAKE", "event=hdmi_check port=%d phase=confirm adb=%s", key:match("^23:") and 1 or 2, SERIAL)
+        end
+        launch(sw, ADB, {"-s", SERIAL, "shell", hdmiCommand(key, not slept)}, 3, function(code, reply)
+            hdmiSending = false
+            local token = code == 0 and reply:match("^%s*searching (android%.os%.Binder@%x+:%d+)%s*$")
+            if code == 0 and not slept and not token then
+                token = reply:match("^%s*searching (23:android%.os%.Binder@%x+:%d+)%s*$")
+            end
+            local result = code == 0 and reply:match("^%s*([a-z_]+)%s*$") or "unavailable"
+            if not key and token and clock() - start <= 3 then
+                if token ~= swKey then swKey, swSince = token, start end
+                swLast = start
+                result = "searching"
+            else
+                resetSamples()
+                if key and code == 0 then
+                    local boot, stamp = reply:match("^%s*asleep ([0-9a-f%-]+):(%d+)%s*$")
+                    if boot and #boot == 36 then
+                        hdmiSleepId = boot .. ":" .. stamp
+                        sleepId, s.lastSleep, result = nil, "asleep", "asleep"
+                        if slept then sleepRequested = true end
+                    end
+                end
+            end
+            if result ~= swState or key then
+                emit("WAKE", "event=hdmi_check result=%s", result)
+                swState = result
+            end
+            if wakePending then
+                local source = wakePending
+                wakePending = nil
+                if not slept and screenState() == "lit" then syncPanel(source, clock(), false) end
+            end
+            if not key and code == 1 and offline(reply) and not slept then
+                launch(sw, ADB, {"connect", SERIAL}, ADB_TIMEOUT, function() end)
+            end
+        end, function() return not key or (clock() - start < 1 and not sleepInFlight) end)
+    end)
+    -- 只关红米时 Mac 可能一直在输出，没有 screensDidWake。只看 HID 空闲时长，不监听按键内容。
+    local activity
+    if hs.host and hs.host.idleTime then
+        local idleBefore, lastCheck = 0, -math.huge
+        activity = hs.timer.doEvery(0.5, function()
+            local idle = hs.host.idleTime()
+            local resumed = idleBefore >= 5 and idle < 1
+            idleBefore = idle
+            if not resumed or stopped then return end
+            local now = clock()
+            -- 漏掉亮屏通知时，以键鼠活动和实际亮屏状态恢复联动。
+            if slept then
+                if screenState() == "lit" then resume("hid_resume", now, 0) end
+                return
+            end
+            if job.task or job.timer or sleepInFlight then return end
+            if now - lastWake < 4 or now - lastCheck < 5 or screenState() ~= "lit" then return end
+            lastCheck = now
+            syncPanel("hid", now, false)
+        end)
+    end
     local initial = screenState()
     if initial == "dark" then sleep("initial") end
-    emit("WAKE", "listener=ready display=%s delay=%ds wake=hdmi adb=%s", initial, DISPLAY_OFF_DELAY, SERIAL)
+    emit("WAKE", "listener=ready display=%s delay=%ds dark=%ds hdmi=3x%ds",
+        initial, DISPLAY_OFF_DELAY, DARK_CHECK_INTERVAL, HDMI_CHECK_INTERVAL)
     return function()
         observer:stop()
+        hdmiTimer:stop()
+        cancel(sw)
+        if activity then activity:stop() end
         stopWaiting()
         cancel(job)
     end
