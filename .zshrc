@@ -413,6 +413,32 @@ _wsvc() {
   esac
 }
 
+# 只补缺失的 Pi Web HTTPS 入口，保留其他服务和已有的 443 配置。
+_piweb_serve() {
+  local target="http://127.0.0.1:$1" domain=$2 state
+  state=$(tailscale serve status --json | python3 -c '
+import json, sys
+cfg = json.load(sys.stdin) or {}
+host = sys.argv[1] + ":443"
+web = (cfg.get("Web") or {}).get(host) or {}
+root = (web.get("Handlers") or {}).get("/") or {}
+tcp = (cfg.get("TCP") or {}).get("443")
+if (cfg.get("AllowFunnel") or {}).get(host):
+    print("conflict")
+elif tcp and tcp.get("HTTPS") and root.get("Proxy") == sys.argv[2]:
+    print("ready")
+elif tcp or web:
+    print("conflict")
+else:
+    print("missing")
+' "$domain" "$target") || { echo "无法读取 Tailscale Serve 配置，已跳过。" >&2; return 1; }
+  case $state in
+    ready) return 0 ;;
+    missing) tailscale serve --bg --https=443 "$target" >/dev/null ;;
+    *) echo "Tailscale 443 已有其他配置，未覆盖。" >&2; return 1 ;;
+  esac
+}
+
 # 日志/PID 一律放 ~/.pi（logs/ + run/），不往家目录拉屎
 # 默认绑 0.0.0.0（局域网可访问），密码从 ~/.pi/pi-web.password 读，必须有。
 # Tailscale Serve 的域名自动加入白名单；额外域名用 PI_WEB_ALLOWED_HOSTS 指定。
@@ -436,7 +462,20 @@ except (ValueError, AttributeError):
         "PI_WEB_HOSTNAME=${PI_WEB_HOSTNAME:-0.0.0.0}" \
         "PI_WEB_PASSWORD=$pw" \
         "PI_WEB_ALLOWED_HOSTS=$hosts" \
-        pi-web --no-open "${@:2}" }
+        pi-web --no-open "${@:2}" || return $?
+
+  case ${1:-start} in
+    start|restart|open)
+      [[ ${PI_WEB_HOSTNAME:-0.0.0.0} == 0.0.0.0 ]] || return 0
+      [[ -n $ts_host ]] || { echo "未获取到 Tailscale 域名，已跳过 HTTPS 配置。" >&2; return 0; }
+      local pid=$(_ws_pid "$p")
+      if [[ -n $pid && $pid == "$(cat ~/.pi/run/pi-web.pid 2>/dev/null)" ]]; then
+        _piweb_serve "$p" "$ts_host" || echo "Pi Web 已启动，请检查 Tailscale HTTPS 入口。" >&2
+      else
+        echo "无法确认 $p 上的进程是 Pi Web，已跳过 HTTPS 配置。" >&2
+      fi ;;
+  esac
+}
 
 # agent-manager（~/Documents/agent-manager）：端口写死在 server.js，不能改
 # 用法同 piweb：amgr / amgr open / stop / restart / status / logs
