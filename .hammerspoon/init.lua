@@ -5,6 +5,7 @@ end
 require("ocr.apple")
 require("ocr.remote")
 require("process_monitor")
+require("agent_done")
 
 if hs.host.localizedName() == "yy的Mac mini" then
     require("mi_dial")

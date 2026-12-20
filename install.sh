@@ -26,6 +26,8 @@ LINKS=(
   # Codex: ~/.codex/AGENTS.md 是它的全局入口。
   "agents/AGENTS.md"         "$HOME/.pi/agent/AGENTS.md"
   "agents/AGENTS.md"         "$HOME/.codex/AGENTS.md"
+  ".hammerspoon/agent_done/hooks.json"     "$HOME/.codex/hooks.json"
+  ".hammerspoon/agent_done/agent-done.ts"  "$HOME/.pi/agent/extensions/agent-done.ts"
 )
 
 link_file() {

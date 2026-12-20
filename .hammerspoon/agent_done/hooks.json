@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/curl -q -s --noproxy '*' --max-time 1 -d '' -H 'X-Agent-Done: 1' http://127.0.0.1:18763/done/codex >/dev/null || true"
+          }
+        ]
+      }
+    ]
+  }
+}
