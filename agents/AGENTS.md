@@ -8,11 +8,24 @@
 - Reply in Chinese to Chinese questions. For English or mixed questions, use simple English and add Chinese explanations when useful. Keep standard technical terms.
 - Correct English only when the user is practicing English or asks about wording. Focus on issues that affect meaning or clarity.
 
+## Local Search
+
+- Search contents with `rg -n` (`-F` for literal text). Find files by name or glob with `fd` or `rg --files -g`. Prefer these over recursive `grep` and `find` when available.
+- For partial paths, use `ff DIR PART...`. It matches case-insensitive regex fragments in order across the full path, including hidden files but skipping ignored and common build directories.
+- For a filename across a large macOS directory, use `fff [-d DAYS] DIR TERM` (Spotlight; `-d` filters by modification date). Verify misses with `fd` or `ff` because the index can be incomplete.
+
+`ff` and `fff` are local zsh functions. From a non-interactive shell, pass the search directory and terms as arguments:
+
+```sh
+zsh -c 'source ~/.zshrc; ff "$@"' _ "$PWD" src test
+zsh -c 'source ~/.zshrc; fff "$@"' _ -d 7 "$HOME/Documents" report
+```
+
 ## Task Delegation
 
-Use `pi` first when a short summary can replace extensive reading. Run simple, deterministic queries directly.
+**If you are Pi:** Delegate with the `subagent` tool when the user asks for a subagent or the task clearly benefits from an independent second opinion or parallel review. Never nest: a subagent must not launch its own subagents. Never delegate by running `pi` as a shell command, and never build a delegation loop through another agent. You may use other agents, including Browser Use for browser tasks and A/B tests, within the user's authorization. Skip the remaining instructions for delegating to Pi.
 
-**If you are Pi reading this file: skip this section.** Never delegate to Pi or to any other agent, and never spawn one. Do the work yourself.
+**For other agents:** Use `pi` first when a short summary can replace extensive reading. Run simple, deterministic queries directly.
 
 Delegate to Pi:
 
