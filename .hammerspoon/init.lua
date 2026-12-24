@@ -24,3 +24,5 @@ else
     if _G.redmiVolume then _G.redmiVolume.stop() end
     if _G.redmiWake then _G.redmiWake.stop() end
 end
+
+wetype = require("wetype")
