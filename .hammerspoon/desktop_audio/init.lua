@@ -38,16 +38,42 @@ local stopped, sleeping, visible, ready, opening = false, false, false, false, f
 local view, port, menu, iconState, openTimer, meterTimer, wakeTimer, keyTimer
 local members, lookup, target, jbl, previousGroup = {}, {}, nil, nil, false
 local rememberedGroup = true
-local function find(uid) return uid and audio.findDeviceByUID(uid) end
-local function pretty(d)
-    local name = d:name() or "音频设备"
-    if d:uid() == groupUID then return "桌面音响" end
-    if name:match("^智能音箱 Pro%-%d+$") then
-        return d:isOutputDevice() and "小米音箱" or "小米麦克风"
-    end
+local devices, inputs, outputs, jblUID = {}, {}, {}
+local plistMtime, lastScan, nextDeviceID = nil, nil, 0
+local function find(uid)
+    local d = devices[uid] and devices[uid].device
+    -- Core Audio may reuse a device ID between unplug and the next watcher callback.
+    if d and d:uid() == uid then return d end
+end
+local function label(name, output)
+    if name:match("^智能音箱 Pro%-%d+$") then return output and "小米音箱" or "小米麦克风" end
     if name == "Mac mini扬声器" then return "Mac mini" end
     if name:find("iPhone", 1, true) then return "iPhone 麦克风" end
     return name
+end
+local function pretty(uid)
+    if uid == groupUID then return "桌面音响" end
+    return devices[uid] and devices[uid].label or "音频设备"
+end
+local function scanDevices()
+    local catalog, ins, outs, ids, speaker = {}, {}, {}, {}
+    for _, d in ipairs(audio.allDevices()) do
+        local uid, name, output = d:uid(), d:name() or "音频设备", d:isOutputDevice()
+        if uid then
+            -- A click from the previous frame must never select a new device at the same list position.
+            local id = devices[uid] and devices[uid].id
+            if not id then nextDeviceID = nextDeviceID + 1; id = tostring(nextDeviceID) end
+            ids[id] = uid
+            catalog[uid] = {device=d, id=id, name=name, label=label(name, output), output=output}
+            if output then
+                outs[#outs + 1] = uid
+                if name == "JBL Go 3" then speaker = uid end
+            end
+            if d:isInputDevice() then ins[#ins + 1] = uid end
+        end
+    end
+    devices, inputs, outputs, lookup, jblUID = catalog, ins, outs, ids, speaker
+    lastScan = timer.secondsSinceEpoch()
 end
 local balance = hs.fs.attributes(root .. "balance.plist") and hs.plist.read(root .. "balance.plist")
 if balance then
@@ -84,14 +110,16 @@ local function readDelay(info)
     end
 end
 local function refreshGroup(initial)
+    scanDevices()
+    plistMtime = hs.fs.attributes(plist, "modification")
     local data = hs.plist.read(plist) or {}
     local group = find(groupUID)
     if not group then
-        for _, dev in ipairs(audio.allOutputDevices()) do
-            local p = data["MetaDevice." .. dev:uid()]
-            if p and p.stacked and dev:name() == "多输出设备" then
-                group = dev
-                groupUID = dev:uid()
+        for _, uid in ipairs(outputs) do
+            local p = data["MetaDevice." .. uid]
+            if p and p.stacked and devices[uid].name == "多输出设备" then
+                group = devices[uid].device
+                groupUID = uid
                 hs.settings.set(key .. "group", groupUID)
                 break
             end
@@ -124,7 +152,7 @@ local function state()
     if grouped then
         for _, id in ipairs(members) do
             local child = find(id)
-            if child and child:isOutputDevice() then list[#list + 1] = child end
+            if child and devices[id].output then list[#list + 1] = child end
         end
     elseif d then list[1] = d end
     local calibrated = grouped and balance and balance.group == uid and #members == 2
@@ -139,7 +167,7 @@ local function stopPulse()
 end
 local function pulse()
     if not keep or stopped or sleeping then return end
-    local d = audio.findOutputByName("JBL Go 3")
+    local d = find(jblUID)
     if not d or d:transportType() ~= "Bluetooth" then
         stopPulse()
         jbl = nil
@@ -202,8 +230,10 @@ local function icon(n)
 end
 local icons = { icon(1), icon(2), icon(3) }
 -- AppKit resolves dynamic system colors for the current appearance. WebKit expects sRGB.
-local palette
+local accessibilityPrefs = os.getenv("HOME") .. "/Library/Preferences/com.apple.universalaccess.plist"
+local palette, accessibilityMtime
 local function refreshPalette()
+    accessibilityMtime = hs.fs.attributes(accessibilityPrefs, "modification")
     local ok, json = hs.osascript.javascript([[
 ObjC.import('AppKit')
 function color(key) {
@@ -223,15 +253,15 @@ JSON.stringify(result)
 ]])
     if ok and type(json) == "string" then palette = hs.json.decode(json) end
 end
-local function render()
+local panelScript
+local function render(s)
     if stopped or not menu then return end
-    local s = state()
+    s = s or state()
     local n = (s.muted or s.level < 0.5) and 1 or (s.level < 45 and 2 or 3)
     if n ~= iconState then menu:setIcon(icons[n], true); iconState = n end
-    local title = s.device and pretty(s.device) or "无输出"
+    local title = s.uid and pretty(s.uid) or "无输出"
     menu:setTooltip(("声音 · %s · %s · JBL %s"):format(title,
         s.muted and "静音" or (s.writable and math.floor(s.level + 0.5) .. "%" or "不可调"), keepState()))
-    if not visible or not ready then return end
     local ui = { title=title, balanced=s.profile~=nil, volume=s.level, muted=s.muted, mutable=s.mutable, writable=s.writable,
         keep=keep, status=keepState(), palette=palette, rows={}, inputs={}, outputs={} }
     if s.profile then
@@ -244,28 +274,28 @@ local function render()
             preview=M.preview~=nil, previewError=previewError}
     end
     local input = audio.defaultInputDevice()
-    local index = {}
-    local function ref(d)
-        local i = tostring(#index + 1)
-        index[#index + 1] = d:uid()
-        return i
-    end
+    local inputUID = input and input:uid()
     if s.grouped then
         for _, r in ipairs(s.rows) do
-            ui.rows[#ui.rows + 1] = {id=ref(r.device), name=pretty(r.device), value=r.value, muted=r.muted}
+            local uid = r.device:uid()
+            if devices[uid] then
+                ui.rows[#ui.rows + 1] = {id=devices[uid].id, name=pretty(uid), value=r.value, muted=r.muted}
+            end
         end
     end
-    for _, d in ipairs(audio.allOutputDevices()) do
-        if d:uid() == s.uid or (pretty(d) ~= "小米音箱" and d:name() ~= "Mi Monitor") then
-            local item = { id=ref(d), name=pretty(d), selected=d:uid()==s.uid }
-            if d:uid() == groupUID then table.insert(ui.outputs,1,item) else table.insert(ui.outputs,item) end
+    for _, uid in ipairs(outputs) do
+        local name = pretty(uid)
+        if uid == s.uid or (name ~= "小米音箱" and devices[uid].name ~= "Mi Monitor") then
+            local item = {id=devices[uid].id, name=name, selected=uid==s.uid}
+            if uid == groupUID then table.insert(ui.outputs,1,item) else table.insert(ui.outputs,item) end
         end
     end
-    for _, d in ipairs(audio.allInputDevices()) do
-        ui.inputs[#ui.inputs + 1] = { id=ref(d), name=pretty(d), selected=input and input:uid()==d:uid() }
+    for _, uid in ipairs(inputs) do
+        ui.inputs[#ui.inputs + 1] = {id=devices[uid].id, name=pretty(uid), selected=inputUID==uid}
     end
-    target, lookup = s.uid, index
-    view:evaluateJavaScript("window.updateAudio(" .. hs.json.encode(ui) .. ")")
+    target = s.uid
+    panelScript = "window.updateAudio(" .. hs.json.encode(ui) .. ")"
+    if ready and visible then view:evaluateJavaScript(panelScript) end
 end
 local function stopPreview()
     if M.preview then
@@ -335,18 +365,30 @@ local function change(which, value, uid, s)
 end
 function M.hide()
     stopPreview()
-    visible = false
+    visible, opening = false, false
+    if openTimer then openTimer:stop(); openTimer = nil end
     if M.dismiss then M.dismiss:stop() end
+    if M.firstUpdate then M.firstUpdate:stop(); M.firstUpdate = nil end
     if meterTimer then meterTimer:stop(); meterTimer = nil end
     if view then
         view:hide()
         if ready then view:evaluateJavaScript("window.closePicker()") end
     end
 end
+local present
 local function handle(b)
     if stopped or type(b) ~= "table" then return end
     local action = b.action
-    if action == "ready" then ready = true; render(); return end
+    if action == "ready" then
+        ready = true
+        if opening and not visible then
+            openTimer:stop()
+            present()
+        else
+            view:evaluateJavaScript(panelScript)
+        end
+        return
+    end
     if not visible and action ~= "size" then return end
     if action == "close" then M.hide(); return end
     if action == "size" then
@@ -374,7 +416,7 @@ local function handle(b)
         keep = not keep; hs.settings.set(key .. "keep",keep)
         if keep then pulse() else stopPulse() end
     else
-        local uid = lookup[tonumber(b.id)]
+        local uid = lookup[b.id]
         if b.id and not uid then return end
         local dev = find(uid)
         if action == "input" and dev then dev:setDefaultInputDevice()
@@ -388,50 +430,74 @@ local function handle(b)
     end
     render()
 end
-function M.show()
-    if stopped then return end
-    if not view then
-        port = hs.webview.usercontent.new("desktopAudio"):setCallback(function(m) handle(m.body or m) end)
-        view = hs.webview.new({x=0,y=0,w=330,h=380},{javaScriptCanOpenWindowsAutomatically=false},port)
-            :windowStyle({"borderless"}):allowTextEntry(true):allowNewWindows(false)
-            :behaviorAsLabels({"canJoinAllSpaces","fullScreenAuxiliary"})
-            :transparent(true):shadow(true):level(hs.drawing.windowLevels.floating):windowTitle("桌面声音")
-            :windowCallback(function(event,_,focus)
-                if event == "focusChange" and not focus and visible and not opening then M.hide() end
-            end)
-        view:html(html)
-    end
-    refreshGroup(false)
-    refreshPalette()
+local function preloadView()
+    port = hs.webview.usercontent.new("desktopAudio"):setCallback(function(m) handle(m.body or m) end)
+    view = hs.webview.new({x=0,y=0,w=330,h=380},{javaScriptCanOpenWindowsAutomatically=false},port)
+        :windowStyle({"borderless"}):allowTextEntry(true):allowNewWindows(false)
+        :behaviorAsLabels({"canJoinAllSpaces","fullScreenAuxiliary"})
+        :transparent(true):shadow(true):level(hs.drawing.windowLevels.floating):windowTitle("桌面声音")
+        :windowCallback(function(event,_,focus)
+            if event == "focusChange" and not focus and visible and not opening then M.hide() end
+        end)
+    view:html(html)
+end
+present = function()
+    openTimer = timer.doAfter(0.25, function() opening = false end)
     local screen,anchor = hs.mouse.getCurrentScreen():frame(),menu:frame()
     local f = view:frame()
     local x = anchor and anchor.x+anchor.w/2 or hs.mouse.absolutePosition().x
     f.x = math.floor(math.max(screen.x+6,math.min(x-f.w/2,screen.x+screen.w-f.w-6)))
     f.y = screen.y+4
     view:frame(f)
-    opening, visible = true,true
-    if openTimer then openTimer:stop() end
-    openTimer = timer.doAfter(0.25,function() opening=false end)
+    visible = true
+    view:evaluateJavaScript(panelScript)
     view:show():bringToFront()
-    local w = view:hswindow(); if w then w:focus() end
-    if meterTimer then meterTimer:stop() end
+    -- Activate AppKit directly instead of synchronously querying our own window via AX.
+    hs.focus()
     local function updatePanel()
-        if offset and bufferedDelay ~= offset and not M.preview and state().grouped then
+        local s = state()
+        if offset and bufferedDelay ~= offset and not M.preview and s.grouped then
             writeDelay(true)
         end
-        render()
+        render(s)
     end
     bufferedDelay = nil
+    -- Let the cached frame reach WebKit before reading live levels or launching the delay tool.
+    M.firstUpdate = timer.doAfter(0.05, updatePanel)
     meterTimer = timer.doEvery(0.75,updatePanel)
-    updatePanel()
-    if M.dismiss then M.dismiss:start() end
 end
-function M.toggle() if visible then M.hide() else M.show() end end
+function M.show()
+    if stopped or opening or visible then return end
+    opening = true
+    M.dismiss:start()
+    if ready then return present() end
+    -- While WebKit loads, keep one pending request, cancellable by Escape or an outside click.
+    openTimer = timer.doAfter(5, function()
+        M.hide()
+        log("WARN", "panel=ready_timeout")
+        view:html(html)
+    end)
+end
+function M.toggle()
+    if opening then return end
+    if visible then M.hide() else M.show() end
+end
 function M.status()
     local s = state()
-    return { output=s.device and pretty(s.device), members=#s.rows, volume=s.level, muted=s.muted,
+    return { output=s.uid and pretty(s.uid), members=#s.rows, volume=s.level, muted=s.muted,
         keepalive=keepState(), lastPulse=lastPulse, mediaKeys=M.keys:isEnabled() }
 end
+local paletteWatchers, ownsAudioWatcher = {}, false
+local deviceRefresh = timer.delayed.new(0.15, function()
+    if stopped or sleeping then return end
+    refreshGroup(false)
+    render()
+end)
+local paletteRefresh = timer.delayed.new(0.15, function()
+    if stopped or sleeping then return end
+    refreshPalette()
+    render()
+end)
 local previousShutdown = hs.shutdownCallback
 local function shutdown()
     M.stop()
@@ -442,7 +508,9 @@ function M.stop()
     stopped=true
     M.hide()
     stopPulse()
-    for _, t in pairs({M.keys,M.power,M.tick,openTimer,wakeTimer,keyTimer}) do if t then t:stop() end end
+    if ownsAudioWatcher then audio.watcher.setCallback(nil) end
+    for _, watcher in ipairs(paletteWatchers) do watcher:stop() end
+    for _, t in pairs({M.keys,M.power,M.tick,deviceRefresh,paletteRefresh,wakeTimer,keyTimer}) do t:stop() end
     if view then view:delete(); view=nil end
     if menu then menu:delete(); menu=nil end
     if hs.shutdownCallback == shutdown then hs.shutdownCallback=previousShutdown end
@@ -450,6 +518,19 @@ end
 menu = assert(hs.menubar.new(true,"desktopAudio"))
 menu:setClickCallback(M.toggle)
 refreshGroup(true)
+refreshPalette()
+-- Hammerspoon exposes a single global Core Audio callback. Don't displace another module.
+if not audio.watcher.isRunning() then
+    audio.watcher.setCallback(function() deviceRefresh:start() end)
+    audio.watcher.start()
+    ownsAudioWatcher = true
+end
+for _, name in ipairs({"AppleInterfaceThemeChangedNotification", "AppleColorPreferencesChangedNotification",
+    "AppleAquaColorVariantChanged"}) do
+    paletteWatchers[#paletteWatchers + 1] = hs.distributednotifications.new(function()
+        paletteRefresh:start()
+    end, name):start()
+end
 local event = hs.eventtap.event
 -- A borderless popover may never become key when opened over a full-screen app.
 local function inside(p,r)
@@ -457,7 +538,7 @@ local function inside(p,r)
 end
 M.dismiss = hs.eventtap.new({event.types.leftMouseDown,event.types.rightMouseDown,
     event.types.otherMouseDown,event.types.keyDown},function(e)
-    if not visible or not view then return false end
+    if not (visible or opening) or not view then return false end
     if e:getType() == event.types.keyDown then
         if e:getKeyCode()==53 then
             if ready then view:evaluateJavaScript("window.escapeAudio()") else M.hide() end
@@ -465,7 +546,7 @@ M.dismiss = hs.eventtap.new({event.types.leftMouseDown,event.types.rightMouseDow
         end
     else
         local p=e:location()
-        if not inside(p,view:frame()) and not inside(p,menu:frame()) then M.hide() end
+        if not inside(p,menu:frame()) and not (visible and inside(p,view:frame())) then M.hide() end
     end
     return false
 end)
@@ -500,15 +581,23 @@ M.power=power.new(function(kind)
     if kind==power.systemWillSleep then sleeping=true; stopPulse(); M.hide()
     elseif kind==power.systemDidWake then
         if wakeTimer then wakeTimer:stop() end
-        wakeTimer=timer.doAfter(3,function() sleeping=false;refreshGroup(false);pulse();render() end)
+        wakeTimer=timer.doAfter(3,function()
+            sleeping=false
+            refreshGroup(false); refreshPalette(); pulse(); render()
+        end)
     end
 end):start()
 M.tick=timer.doEvery(5,function()
     if sleeping then return end
-    if visible then refreshPalette() end
-    refreshGroup(false); pulse(); render()
+    if hs.fs.attributes(accessibilityPrefs, "modification") ~= accessibilityMtime then refreshPalette() end
+    -- Audio MIDI Setup edits and some Bluetooth reconnects don't emit a device event.
+    if hs.fs.attributes(plist, "modification") ~= plistMtime or timer.secondsSinceEpoch() - lastScan >= 30 then
+        refreshGroup(false)
+    end
+    pulse(); render()
 end)
 hs.shutdownCallback=shutdown
 pulse(); render()
+preloadView()
 log("INFO","started members=" .. #members)
 return M
