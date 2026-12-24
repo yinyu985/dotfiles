@@ -27,6 +27,10 @@ fpath[1,0]="/opt/homebrew/share/zsh/site-functions"
 [ -z "${MANPATH-}" ] || export MANPATH=":${MANPATH#:}"
 export INFOPATH="/opt/homebrew/share/info:${INFOPATH:-}"
 
+# ADB 服务端由 Hammerspoon（adb_server.lua）唯一持有，因为它有「本地网络」权限。
+# 终端只连那个本机套接字，不自己起服务端，否则连不上局域网设备。
+export ADB_SERVER_SOCKET="localfilesystem:$HOME/.android/adb-shared.sock"
+
 # ---------------------------------------------------------------------------
 # Zsh Completion
 # ---------------------------------------------------------------------------
