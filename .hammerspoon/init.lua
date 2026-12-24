@@ -17,7 +17,7 @@ if hs.host.localizedName() == "yy的Mac mini" then
     -- 音量由桌面音响接管，红米只做电源和输入源联动。
     redmiWake = require("redmi_wake")
     if hs.fs.attributes(os.getenv("HOME") .. "/Library/Application Support/Redmi27U/hdmi/bridge") then
-        hdmiAudio = require("hdmi_audio")
+        hideRedmiAudio = require("hide_redmi_audio")
     end
     desktopAudio = require("desktop_audio")
 else

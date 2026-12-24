@@ -1,7 +1,7 @@
--- 本机显示器指纹及授权开关均放在 dotfiles 之外。控制台用 hdmiAudio.status() / disable()。
+-- 本机显示器指纹及授权开关均放在 dotfiles 之外。控制台用 hideRedmiAudio.status() / disable()。
 local M = {}
 local dir = os.getenv("HOME") .. "/Library/Application Support/Redmi27U/hdmi/"
-local patch = require("hdmi_audio.edid")
+local patch = require("hide_redmi_audio.edid")
 local function read(name)
     local f = io.open(dir .. name, "rb")
     if not f then return nil end
@@ -11,7 +11,7 @@ local function read(name)
 end
 
 local function log(level, message)
-    local line = ("-- [hdmi] %-5s %s"):format(level, message:gsub("%s+", " ")):sub(1, 100)
+    local line = ("-- [hide_redmi] %-5s %s"):format(level, message:gsub("%s+", " ")):sub(1, 100)
     hs.printf("%s", line)
     local f = io.open(dir .. "status.log", "a")
     if f then f:write(os.date("%F %T "), line, "\n"); f:close() end
