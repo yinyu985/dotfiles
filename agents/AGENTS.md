@@ -23,11 +23,15 @@ zsh -c 'source ~/.zshrc; fff "$@"' _ -d 7 "$HOME/Documents" report
 
 ## Task Delegation
 
-**If you are Pi:** Use the `subagent` tool when asked, or for an independent second opinion. Never nest subagents, and never delegate by running `pi` as a shell command. Skip the rest of this section.
+**All agents: work in the main session by default.** Delegate only when at least two clearly independent tasks can make progress at the same time, without waiting for each other's results or competing for shared mutable state. Before delegating, identify the parallel tasks and who owns each. If unsure, work directly. Never hand off an entire serial task just to run it in the background.
 
-**For other agents:** Use `pi` first when a short summary can replace extensive reading. Run simple, deterministic queries directly.
+- Reassess at each phase. Independent research can run in parallel; implementation that depends on that research must wait.
+- Keep sequential skill execution in the main session. For example, one Safari window running a CUA job search has one controller: read the JD, assess it, optionally favorite and verify, record, then advance. Do not split it across agents or delegate the loop to a single worker.
+- Keep progress visible in the main conversation. For long runs, report verified counts at meaningful checkpoints and flag blockers promptly.
 
-Delegate to Pi:
+**If you are Pi:** For eligible parallel work use only the `subagent` tool. Never nest subagents or delegate by running `pi` as a shell command. Skip the rest of this section.
+
+**For other agents:** Run simple, deterministic queries directly. Only for independent parallel work that meets the rules above, consider delegating these tasks to Pi:
 
 - Repository exploration, directory analysis, file discovery.
 - Tracing calls, references, reusable patterns and related tests.
