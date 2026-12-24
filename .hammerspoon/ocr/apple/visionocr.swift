@@ -34,31 +34,41 @@ func isWellFormedNumber(_ text: String) -> Bool {
         options: .regularExpression) != nil
 }
 
+func needsNumberSplit(_ text: String) -> Bool {
+    guard text.contains("%") || text.contains("％") else { return false }
+    var number = text.replacingOccurrences(of: "−", with: "-")
+        .replacingOccurrences(of: "％", with: "%")
+    for currency in ["$", "€", "¥", "£"] { number = number.replacingOccurrences(of: currency, with: "") }
+    if number.hasPrefix("("), number.hasSuffix(")") {
+        number = "-" + number.dropFirst().dropLast()
+    }
+    return !isWellFormedNumber(number)
+}
+
 func characterBoxes(_ candidate: VNRecognizedText) -> [OCRCharacter]? {
     let text = candidate.string
-    // Accurate recognition returns word-level boxes; these are not glyph bounds.
-    // Ordinary words and single numbers never need substring data.
-    // Avoid thousands of unused objects crossing the Foundation-to-Lua bridge.
-    if !text.contains(where: { $0.isWhitespace }) {
-        guard text.contains("%") || text.contains("％") else { return nil }
-        var number = text.replacingOccurrences(of: "−", with: "-")
-            .replacingOccurrences(of: "％", with: "%")
-        for currency in ["$", "€", "¥", "£"] { number = number.replacingOccurrences(of: currency, with: "") }
-        if number.hasPrefix("("), number.hasSuffix(")") {
-            number = "-" + number.dropFirst().dropLast()
-        }
-        if isWellFormedNumber(number) {
-            return nil
-        }
+    let words = text.split(whereSeparator: \.isWhitespace)
+    guard let first = words.first else { return nil }
+    func token(_ range: Range<String.Index>, space: Bool = false) -> OCRCharacter {
+        let box = space ? CGRect.zero : (try? candidate.boundingBox(for: range)?.boundingBox) ?? .zero
+        return OCRCharacter(text: String(text[range]), x: box.minX, y: box.minY,
+            width: box.width, height: box.height)
     }
-    return text.indices.map { index in
-        let end = candidate.string.index(after: index)
-        // Vision returns zero rectangles for whitespace. Keep its text so a
-        // consumer can preserve spacing when splitting only confirmed columns.
-        let box = (try? candidate.boundingBox(for: index..<end)?.boundingBox) ?? .zero
-        return OCRCharacter(text: String(candidate.string[index..<end]),
-            x: box.minX, y: box.minY, width: box.width, height: box.height)
+    if words.count == 1 {
+        guard needsNumberSplit(String(first)) else { return nil }
+        return first.indices.map { token($0..<text.index(after: $0)) }
     }
+    // Accurate Vision reports word bounds. Preserve the original whitespace for
+    // layout's round-trip check rather than asking Vision for empty rectangles.
+    var boxes: [OCRCharacter] = []
+    var previous = text.startIndex
+    for word in words {
+        if previous < word.startIndex { boxes.append(token(previous..<word.startIndex, space: true)) }
+        boxes.append(token(word.startIndex..<word.endIndex))
+        previous = word.endIndex
+    }
+    if previous < text.endIndex { boxes.append(token(previous..<text.endIndex, space: true)) }
+    return boxes
 }
 
 struct Configuration: Decodable {
@@ -169,6 +179,11 @@ func configuredRequest(_ config: Configuration) throws -> VNRecognizeTextRequest
 
 private let tickerDecorations: Set<Character> = ["•", "·", "・", "®", "©", "◎", "⁃", "∙", "※", "★", "☆"]
 
+// Plain uppercase word pairs also occur in menus. Require a market name for
+// undotted suffixes, but allow vendor-specific dotted identifiers.
+private let exchanges: Set<String> = ["NASDAQ", "NYSE", "AMEX", "ARCA", "BATS", "OTC", "HKEX", "SEHK",
+    "SSE", "SZSE", "LSE", "TSX", "ASX", "SGX", "TSE", "XETRA", "CBOE", "EUREX", "SMART"]
+
 // "TICKER VENUE" only; anything else (prices, notes) is left alone.
 // Decoration tokens (•, ®) are dropped before counting.
 func tickerCellParts(_ text: String) -> (ticker: String, venue: String)? {
@@ -183,25 +198,17 @@ func tickerCellParts(_ text: String) -> (ticker: String, venue: String)? {
     guard tokens.count == 2 else { return nil }
     let ticker = tokens[0], venue = tokens[1]
     guard (1...6).contains(ticker.count),
-          ticker.range(of: "^[A-Z0-9]+$", options: .regularExpression) != nil,
+          ticker.range(of: #"^[A-Z0-9]+(\.[A-Z0-9]+)?$"#, options: .regularExpression) != nil,
           (3...12).contains(venue.count),
-          venue.range(of: "^[A-Z][A-Z.,]*$", options: .regularExpression) != nil else { return nil }
+          exchanges.contains(venue) || venue.range(of: #"^[A-Z]{2,}\.[A-Z]+$"#, options: .regularExpression) != nil
+          else { return nil }
     return (ticker, venue)
 }
 
-// Permissive test for "this cell may be a ticker": uppercase short first token,
-// a venue-looking tail without digits. The strict check above is applied only to
-// the re-read text.
-func tickerCandidate(_ text: String) -> String? {
-    let parts = text.split(separator: " ").map(String.init)
-    guard parts.count >= 2 else { return nil }
-    let ticker = parts[0]
-    guard (1...6).contains(ticker.count),
-          ticker.range(of: "^[A-Z0-9]+$", options: .regularExpression) != nil else { return nil }
-    let rest = parts.dropFirst().joined()
-    guard !rest.isEmpty, rest.count <= 14,
-          rest.range(of: "[0-9]", options: .regularExpression) == nil else { return nil }
-    return ticker
+// Keep merged or mis-cased cells near true ticker/venue pairs for the second pass.
+func tickerColumnCandidate(_ text: String) -> Bool {
+    (3...24).contains(text.count) && text.contains(where: \.isLetter)
+        && text.range(of: #"^[A-Za-z0-9., ]+$"#, options: .regularExpression) != nil
 }
 
 func editDistance(_ left: String, _ right: String) -> Int {
@@ -258,39 +265,157 @@ func isPlaceholderBar(_ item: OCRItem, image: CGImage) -> Bool {
     return ink.width >= 6 && ink.height <= max(3, ink.width * 0.35)
 }
 
-// The mixed Chinese/English model turns the ~8 px exchange suffix into N/Q/O/M
-// noise. Re-read each ticker cell alone with the English model. One request per
-// cell, all inside this process, so no second full-image pass and no extra
-// helper launch.
+// Downsampling a dense ticker grid can lose entire numeric columns. Use the
+// fast pass only to locate possible gaps, never as a source of numbers.
+private func recoverGrid(_ items: [OCRItem], image: CGImage, request: VNRecognizeTextRequest) throws -> [OCRItem]? {
+    let nx = (image.width + 719) / 720, ny = (image.height + 799) / 800
+    guard nx > 1, ny > 1, nx * ny <= 16, items.count >= 12 else { return nil }
+    let left = items.filter { $0.x < 0.20 }
+    guard left.count >= 12, let edge = left.map({ $0.x + $0.width }).max(), edge < 0.30,
+          left.filter({ tickerCellParts($0.text) != nil }).count * 4 >= left.count * 3 else { return nil }
+    let probe = VNRecognizeTextRequest()
+    probe.recognitionLevel = .fast
+    probe.recognitionLanguages = ["en-US"]
+    probe.minimumTextHeight = 0
+    try VNImageRequestHandler(cgImage: image).perform([probe])
+    let missing = (probe.results ?? []).filter { observation in
+        let x = observation.boundingBox.midX
+        return x > edge && !items.contains { $0.x <= x && x <= $0.x + $0.width }
+    }
+    guard missing.count >= left.count / 2 else { return nil }
+
+    // Pad each tile so words near a seam are complete. Only the tile owning
+    // the center of a box emits it. Crops use top-left, Vision bottom-left.
+    let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+    let w = bounds.width / CGFloat(nx), h = bounds.height / CGFloat(ny)
+    var grid: [OCRItem] = []
+    for row in 0..<ny {
+        for col in 0..<nx {
+            let core = CGRect(x: CGFloat(col) * w, y: CGFloat(row) * h, width: w, height: h)
+            let area = core.insetBy(dx: -96, dy: -32).integral.intersection(bounds)
+            guard let tile = image.cropping(to: area) else { return nil }
+            try VNImageRequestHandler(cgImage: tile).perform([request])
+            for result in request.results ?? [] {
+                let box = result.boundingBox
+                let rect = CGRect(x: area.minX + box.minX * area.width, y: area.minY + (1 - box.maxY) * area.height,
+                    width: box.width * area.width, height: box.height * area.height)
+                guard core.contains(CGPoint(x: rect.midX, y: rect.midY)),
+                      let candidate = result.topCandidates(1).first else { continue }
+                let item = OCRItem(text: candidate.string, confidence: candidate.confidence,
+                    x: rect.minX / bounds.width, y: 1 - rect.maxY / bounds.height,
+                    width: rect.width / bounds.width, height: rect.height / bounds.height,
+                    characters: nil, candidates: nil)
+                grid.append(item)
+            }
+        }
+    }
+    // Reject partial or shifted re-reads: every existing cell must have its own
+    // spatial counterpart. Keep ticker symbols and higher-confidence readings.
+    guard grid.count >= items.count + left.count / 2,
+          grid.filter({ isWellFormedNumber($0.text) }).count >= left.count * 2 else { return nil }
+    var matched = Set<Int>()
+    for original in items {
+        guard let index = grid.firstIndex(where: { cell in
+            let x = cell.x + cell.width / 2
+            let dy = abs(cell.y + cell.height / 2 - original.y - original.height / 2)
+            return x >= original.x && x <= original.x + original.width
+                && dy < max(original.height, cell.height) * 0.6
+        }), matched.insert(index).inserted else { return nil }
+        if original.x < edge || original.confidence >= grid[index].confidence || !grid[index].text.contains(where: \.isNumber) {
+            grid[index] = original
+        }
+    }
+    return grid
+}
+
+// Re-read a single strip rather than starting a separate English request per cell.
 func refineTickerColumn(_ items: [OCRItem], image: CGImage, config: Configuration)
     throws -> ([OCRItem], Double, Int) {
     var targets: [Int] = []
-    for (index, item) in items.enumerated() where item.x < 0.2 && tickerCandidate(item.text) != nil {
+    for (index, item) in items.enumerated() where item.x < 0.2 && tickerColumnCandidate(item.text) {
         targets.append(index)
     }
-    guard targets.count >= 3 else { return (items, 0, 0) }
+    // Keep the largest run of vertically adjacent candidates: a lone look-alike
+    // line far from the grid would otherwise stretch the strip over the screen.
+    let ordered = targets.sorted { items[$0].y > items[$1].y }
+    var groups: [[Int]] = []
+    for index in ordered {
+        if let previous = groups.last?.last {
+            let gap = (items[previous].y + items[previous].height / 2)
+                - (items[index].y + items[index].height / 2)
+            if gap > max(items[previous].height, items[index].height) * 2.5 {
+                groups.append([index])
+                continue
+            }
+            groups[groups.count - 1].append(index)
+        } else {
+            groups.append([index])
+        }
+    }
+    let columns = groups.filter { group in
+        group.count >= 3 && group.contains { tickerCellParts(items[$0].text) != nil }
+    }
+    guard let cluster = columns.max(by: { $0.count < $1.count }) else { return (items, 0, 0) }
+    targets = cluster
+
+    var strip: CGRect?
+    for index in targets {
+        let item = items[index]
+        let box = CGRect(x: item.x, y: item.y, width: item.width, height: item.height)
+        strip = strip.map { $0.union(box) } ?? box
+    }
+    let padded = (strip ?? .zero).insetBy(dx: -0.002, dy: -0.002)
+    let pixel = CGRect(x: padded.minX * Double(image.width), y: (1 - padded.maxY) * Double(image.height),
+        width: padded.width * Double(image.width), height: padded.height * Double(image.height)).integral
+        .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    guard pixel.width >= 16, pixel.height >= 8, let crop = image.cropping(to: pixel) else { return (items, 0, 0) }
 
     var english = config
     english.languages = ["en-US"]
+    english.automaticLanguageDetection = false
     english.candidateCount = 1
+    let started = ProcessInfo.processInfo.systemUptime
+    let request = try configuredRequest(english)
+    try VNImageRequestHandler(cgImage: crop).perform([request])
+
+    // Convert crop coordinates to the original image before matching rows.
+    var readings: [Int: (distance: Double, text: String)] = [:]
+    for observation in request.results ?? [] {
+        guard let candidate = observation.topCandidates(1).first,
+              tickerCellParts(candidate.string) != nil else { continue }
+        let box = observation.boundingBox
+        let centerY = 1 - (pixel.minY + (1 - box.midY) * pixel.height) / Double(image.height)
+        let centerX = (pixel.minX + box.midX * pixel.width) / Double(image.width)
+        var match: Int?
+        var matchDistance = Double.greatestFiniteMagnitude
+        for index in targets {
+            let item = items[index]
+            guard (item.x...item.x + item.width).contains(centerX) else { continue }
+            let distance = abs(item.y + item.height / 2 - centerY)
+            guard distance <= item.height * 0.6, distance < matchDistance else { continue }
+            match = index
+            matchDistance = distance
+        }
+        if let match, readings[match].map({ matchDistance < $0.distance }) ?? true {
+            readings[match] = (matchDistance, candidate.string)
+        }
+    }
+
     var output = items
     var refined = 0
-    let started = ProcessInfo.processInfo.systemUptime
     for index in targets {
-        let item = items[index]
-        let padded = CGRect(x: item.x, y: item.y, width: item.width, height: item.height)
-            .insetBy(dx: -0.002, dy: -0.002)
-        let pixel = CGRect(x: padded.minX * Double(image.width), y: (1 - padded.maxY) * Double(image.height),
-            width: padded.width * Double(image.width), height: padded.height * Double(image.height)).integral
-        guard pixel.width >= 16, pixel.height >= 8, let crop = image.cropping(to: pixel) else { continue }
-        let request = try configuredRequest(english)
-        try VNImageRequestHandler(cgImage: crop).perform([request])
-        guard let candidate = request.results?.first?.topCandidates(1).first,
-              let parts = tickerCellParts(candidate.string),
-              let original = tickerCandidate(item.text),
-              editDistance(original, parts.ticker) <= 1 else { continue }
+        guard let reading = readings[index], let parts = tickerCellParts(reading.text) else { continue }
+        let original = items[index].text
+        // A one-digit substitution can silently select a different security.
+        guard original.filter(\.isNumber) == parts.ticker.filter(\.isNumber) else { continue }
+        let compact = original.uppercased().filter { !$0.isWhitespace }
+        let sameCell = editDistance(compact, parts.ticker + parts.venue) <= 1
+        let pair = original.split(separator: " ")
+        let closePair = pair.count == 2 && editDistance(String(pair[0]), parts.ticker) <= 1
+            && editDistance(String(pair[1]), parts.venue) <= 1
+        guard sameCell || closePair else { continue }
         if ProcessInfo.processInfo.environment["OCR_DEBUG_REFINE"] != nil {
-            FileHandle.standardError.write(Data("  \(item.text) -> \(candidate.string)\n".utf8))
+            FileHandle.standardError.write(Data("  \(original) -> \(reading.text)\n".utf8))
         }
         let text = parts.ticker + " " + parts.venue
         if output[index].text != text {
@@ -298,6 +423,10 @@ func refineTickerColumn(_ items: [OCRItem], image: CGImage, config: Configuratio
             output[index].characters = nil
             refined += 1
         }
+    }
+    if config.recognitionLevel == "accurate", config.candidateCount == 1,
+       let grid = try? recoverGrid(output, image: image, request: request) {
+        output = grid
     }
     return (output, (ProcessInfo.processInfo.systemUptime - started) * 1000, refined)
 }
@@ -310,8 +439,8 @@ Default: accurate, zh-Hans/en-US, automatic language detection off,
   language correction off, all text sizes.
 --config accepts languages, recognitionLevel, languageCorrection,
   automaticLanguageDetection, minimumTextHeight, customWords, candidateCount (1...10)
-  and refineTickerCells (default true: one extra English read of a ticker column).
---details returns {items, metadata}, including character boxes for table alignment;
+  and refineTickerCells (default true: re-read ticker rows and check for missing columns).
+--details returns {items, metadata}, including word boxes and merged-number character boxes;
   otherwise output is the original item array.
 --output writes JSON atomically to a file instead of stdout.
 --capabilities reports the installed OS's supported languages and revision.
@@ -392,15 +521,13 @@ do {
         )
     }
 
-    // The mixed Chinese/English model reads the tiny exchange suffix of a ticker
-    // cell ("NASDAQ.NMS", ~8 px) as N/Q/O/M noise. Re-read only that column with
-    // the English model; one extra request, no second full-image pass.
     var refineMS: Double = 0
     var refinedCells = 0
     if let source = CGImageSourceCreateWithURL(imageURL as CFURL, nil),
        let image = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-        if config.refineTickerCells {
-            (items, refineMS, refinedCells) = try refineTickerColumn(items, image: image, config: config)
+        // A failed optional re-read must not lose the original recognition.
+        if config.refineTickerCells, let refined = try? refineTickerColumn(items, image: image, config: config) {
+            (items, refineMS, refinedCells) = refined
         }
         items.removeAll { isPlaceholderBar($0, image: image) }
     }

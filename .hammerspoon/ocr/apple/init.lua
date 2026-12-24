@@ -19,7 +19,7 @@ local log = (function()
     local function emit(prefix, level, message)
         local header = string.format("-- [%s] %-5s ", prefix, level)
         message = tostring(message):gsub("[\r\n]+", " ")
-        print(header .. message:sub(1, 100 - #header))
+        hs.printf("%s", header .. message:sub(1, 100 - #header))
     end
 
     local function new(prefix)
@@ -233,7 +233,7 @@ local function runOCR(job)
       return
     end
 
-    local layoutOK, text, stats = pcall(layout.format, result.items)
+    local layoutOK, text, stats = pcall(layout.format, result.items, job.layoutOptions)
     if not layoutOK or type(text) ~= "string" or type(stats) ~= "table" then
       log:errorf("layout=%s", layoutOK and "invalid_return" or tostring(text))
       finish(job, nil, "OCR 排版失败", "layout_failed")
@@ -243,7 +243,8 @@ local function runOCR(job)
       local n = tonumber(value)
       return n and n == n and n >= 0 and n <= 1000000000 and math.floor(n) or 0
     end
-    log:eventf("layou", "items=%d rows=%d columns=%d", count(stats.items), count(stats.rows), count(stats.columns))
+    log:eventf("layou", "items=%d rows=%d columns=%d merged=%d", count(stats.items), count(stats.rows),
+      count(stats.columns), count(stats.merged))
     local metadata = type(result.metadata) == "table" and result.metadata or {}
     log:eventf("vision", "ms=%.1f process_ms=%.1f revision=%s", tonumber(metadata.recognitionMS) or 0,
       now() - started, tostring(metadata.revision or "unknown"))
@@ -263,18 +264,19 @@ local function runOCR(job)
 end
 
 -- Caller-owned images are never deleted.
-function ocr.runOnImage(imagePath)
+function ocr.runOnImage(imagePath, layoutOptions)
   if type(imagePath) ~= "string" or fs.attributes(imagePath, "mode") ~= "file" then
     alert.show("OCR 图片不存在", 2)
     return false
   end
   local job = beginJob(imagePath, false)
   if not job then return false end
+  job.layoutOptions = layoutOptions
   runOCR(job)
   return true
 end
 
-function ocr.captureSelectionAndRecognize()
+function ocr.captureSelectionAndRecognize(layoutOptions)
   if not screenRecordingState(false) then
     screenRecordingState(true)
     alert.show("Screen capture denied", 3)
@@ -284,6 +286,7 @@ function ocr.captureSelectionAndRecognize()
   local imagePath = fs.temporaryDirectory() .. "hammerspoon_visionocr_" .. hs.host.uuid() .. ".png"
   local job = beginJob(imagePath, true)
   if not job then return false end
+  job.layoutOptions = layoutOptions
   local t = task.new(screenshotCommand, function(exitCode, _, stderr)
     if job.finished then cleanup(job); return end
     local size = fs.attributes(imagePath, "size") or 0
@@ -338,9 +341,9 @@ local function createMenuBarItem()
     item:setTitle("OCR")
   end
 
-  item:setTooltip("Apple Vision OCR")
-  item:setClickCallback(function()
-    ocr.captureSelectionAndRecognize()
+  item:setTooltip("Apple Vision OCR · ⌥ 点击保留原换行")
+  item:setClickCallback(function(keys)
+    ocr.captureSelectionAndRecognize({ preserveLines = keys and keys.alt })
   end)
 
   return item

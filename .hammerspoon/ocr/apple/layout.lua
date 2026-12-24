@@ -1,5 +1,5 @@
 -- Rebuild reading order from Apple Vision's normalized bounding boxes.
--- Plain text stays line-oriented; stable multi-column regions become TSV.
+-- Reflow prose only after isolating tables and summaries.
 local M = {}
 
 local function median(values)
@@ -426,16 +426,24 @@ local function cellText(items)
     return table.concat(parts)
 end
 
-local function mappedRow(row, boundaries, columnCount, splitCharacters)
-    local cells, occupied, contents, collisions = {}, {}, {}, 0
-    local originalOccupancy = {}
-    for i = 1, columnCount do contents[i] = {} end
+-- Scoring candidate tables only needs counts. Build cell strings once, after
+-- the boundaries have been chosen.
+local function occupancy(row, boundaries)
+    local counts, occupied = {}, 0
     for _, item in ipairs(row.items) do
         local column = columnFor(item, boundaries)
-        originalOccupancy[column] = (originalOccupancy[column] or 0) + 1
+        if not counts[column] then occupied = occupied + 1 end
+        counts[column] = (counts[column] or 0) + 1
     end
+    return counts, occupied, #row.items - occupied
+end
+
+local function mappedRow(row, boundaries, columnCount, splitCharacters)
+    local cells, contents = {}, {}
+    local originalOccupancy = splitCharacters == "body" and occupancy(row, boundaries)
+    for i = 1, columnCount do contents[i] = {} end
     for _, item in ipairs(row.items) do
-        local fragments = splitCharacters and splitAcrossColumns(item, boundaries, splitCharacters) or { item }
+        local fragments = splitAcrossColumns(item, boundaries, splitCharacters)
         if splitCharacters == "body" and #fragments > 1 then
             local originalColumn = columnFor(item, boundaries)
             for _, fragment in ipairs(fragments) do
@@ -448,15 +456,11 @@ local function mappedRow(row, boundaries, columnCount, splitCharacters)
         end
         for _, fragment in ipairs(fragments) do
             local column = columnFor(fragment, boundaries)
-            if occupied[column] then collisions = collisions + 1 end
-            occupied[column] = true
             contents[column][#contents[column] + 1] = fragment
         end
     end
     for column, fragments in ipairs(contents) do cells[column] = cellText(fragments) end
-    local occupiedCount = 0
-    for _ in pairs(occupied) do occupiedCount = occupiedCount + 1 end
-    return cells, occupiedCount, collisions
+    return cells
 end
 
 local function rowHasNumber(row)
@@ -470,7 +474,9 @@ local function findTable(rows, medianHeight)
     local best
     for headerIndex, header in ipairs(rows) do
         local columnCount = #header.items
-        if columnCount >= 3 and headerIndex < #rows then
+        -- Each remaining row can contribute at most one point per column.
+        local upperBound = columnCount * (#rows - headerIndex + 1)
+        if columnCount >= 3 and headerIndex < #rows and (not best or upperBound > best.score) then
             local boundaries = boundariesFor(header)
             local boundarySamples = {}
             for index, boundary in ipairs(boundaries) do boundarySamples[index] = { boundary } end
@@ -479,7 +485,7 @@ local function findTable(rows, medianHeight)
                 local row = rows[rowIndex]
                 local gap = previousY - row.centerY
                 if gap > math.max(medianHeight * 4.5, 0.035) then break end
-                local _, occupied, collisions = mappedRow(row, boundaries, columnCount)
+                local _, occupied, collisions = occupancy(row, boundaries)
                 local minimumOccupied = math.max(2, math.ceil(columnCount * 0.6))
                 if occupied >= minimumOccupied and collisions <= math.max(1, math.floor(#row.items * 0.25)) then
                     aligned = aligned + 1
@@ -500,7 +506,7 @@ local function findTable(rows, medianHeight)
                 -- into many OCR fragments. Penalize unused columns and collisions.
                 local score = 0
                 for rowIndex = headerIndex, lastIndex do
-                    local _, occupied, collisions = mappedRow(rows[rowIndex], boundaries, columnCount)
+                    local _, occupied, collisions = occupancy(rows[rowIndex], boundaries)
                     score = score + occupied - (columnCount - occupied) - collisions * 2
                 end
                 if not best or score > best.score then
@@ -522,7 +528,7 @@ local function findTable(rows, medianHeight)
         while best.first > 1 do
             local previous, current = rows[best.first - 1], rows[best.first]
             if previous.centerY - current.centerY > math.max(medianHeight * 2.5, 0.015) then break end
-            local _, occupied, collisions = mappedRow(previous, best.boundaries, best.columnCount)
+            local _, occupied, collisions = occupancy(previous, best.boundaries)
             local numeric = rowHasNumber(previous)
             local minimumOccupied = numeric and math.max(2, math.ceil(best.columnCount * 0.6)) or 2
             if occupied < minimumOccupied or collisions > math.max(2, math.floor(#previous.items * 0.5)) then break end
@@ -723,30 +729,167 @@ local function findSummaries(rows, medianHeight, tableRegions)
     return summaries, covered, maximumColumns
 end
 
--- A UI icon read as a couple of glyphs is noise, not content: low confidence,
--- tiny, letter-free, and made of symbols. Real short captions ("OK", "12") are
--- kept because they have no decorative glyph and no such low confidence.
-local noiseGlyphs = "[•·・®©◎⁃∙※★☆！!%?？%*%+]+"
-local function isNoise(item)
-    if item.confidence >= 0.35 then return false end
-    local length = utf8 and utf8.len(item.text) or #item.text
-    if not length or length < 1 or length > 3 then return false end
-    if item.text:find("%d") then return false end
-    if utf8 and utf8.codes then
-        local ok, cjk = pcall(function()
-            for _, codepoint in utf8.codes(item.text) do
-                if isCJK(codepoint) then return true end
-            end
-            return false
-        end)
-        if ok and cjk then return false end
-    end
-    return item.text:find(noiseGlyphs) ~= nil
+-- Lua pattern classes operate on bytes, not Unicode characters.
+local function marks(text)
+    local set = {}
+    for char in text:gmatch(utf8.charpattern) do set[char] = true end
+    return set
 end
 
-function M.format(items)
+local noiseGlyphs = marks("•·・®©◎⁃∙※★☆！!?？*+")
+local function isNoise(item)
+    if item.confidence >= 0.35 then return false end
+    local length = utf8.len(item.text)
+    if not length or length > 3 then return false end
+    for char in item.text:gmatch(utf8.charpattern) do
+        if not noiseGlyphs[char] then return false end
+    end
+    return true
+end
+
+local sentenceEnd = marks(".!?:;。．！？：；…｡")
+local closingMarks = marks([=["')]}’”》〉」』】）］]=])
+local bullets = marks("-*·•‣⁃■▪▸●○✓➤・#>$%")
+local function endsSentence(text)
+    local tail = text:match(utf8.charpattern .. "$")
+    while closingMarks[tail] do
+        text = text:sub(1, -1 - #tail)
+        tail = text:match(utf8.charpattern .. "$")
+    end
+    return sentenceEnd[tail]
+end
+
+local numerals = marks("一二三四五六七八九十百０１２３４５６７８９")
+local commands = { git = true, cd = true, ls = true, npm = true, npx = true, pip = true, brew = true,
+    sudo = true, curl = true, docker = true, ssh = true, export = true, python = true, python3 = true, echo = true }
+local function structured(text, first)
+    if bullets[text:match("^" .. utf8.charpattern)] or (first >= 0x2460 and first <= 0x2473) then return true end
+    -- Normalize only the marker for matching, never the text copied to the clipboard.
+    local prefix = text:sub(1, 24):gsub("（", "("):gsub("）", ")"):gsub("、", ")"):gsub("．", ".")
+        :gsub(utf8.charpattern, function(c) if numerals[c] then return "1" end end)
+    if prefix:match("^%[%d+%]") or prefix:match("^%d+%)") or prefix:match("^%d+%.[^%d]")
+        or prefix:match("^%(%d+%)") or prefix:match("^%a[.%)]%s") then return true end
+    return commands[text:match("^(%w+)%s")] or text:find("\t", 1, true) or text:find("%s%-%-%a")
+        or text:match("^%S+%s+%-%a") or text:match("^[%w_.]+%s*=") or text:find("%s=%s")
+        or text:match("^[%a_][%w_.]*%(") or text:match("^```") or text:match("^%l+%s+[/~]")
+        or text:match("^%S-：%S") or text:match("^[%w_]+:%s")
+end
+
+-- Assemble inline fragments before reflow. A tab separates cells, not words.
+local function span(text, left, right)
+    local length, first, last = textMetrics(text)
+    local line = { text = text, first = first, last = last, length = length,
+        x = left.x, right = right.right, charWidth = (right.right - left.x) / math.max(1, length),
+        height = left.height, y = left.centerY, finished = endsSentence(text) }
+    line.protected = structured(text, first) or not hasLetters(line)
+    return line
+end
+
+local function proseRow(row)
+    local items, text = row.items, plainRow(row)
+    if #items == 2 and text:find("\t", 1, true) then
+        local left = span(items[1].text, items[1], items[1])
+        left.side = span(items[2].text, items[2], items[2])
+        return left
+    end
+    return span(text, items[1], items[#items])
+end
+
+local function column(line)
+    return { last = line, edge = line.right, parts = { line.text } }
+end
+
+local function wraps(col, nextLine, following)
+    local prev = col.last
+    if prev.protected or nextLine.protected then return false end
+    -- Vision normalizes X and Y independently; use glyph widths only for X.
+    local height = math.max(prev.height, nextLine.height)
+    local step = prev.y - nextLine.y
+    if height > math.min(prev.height, nextLine.height) * 1.5 or step > height * 1.75 or step < height * 0.7 then
+        return false
+    end
+    local cw = prev.charWidth
+    local indent = nextLine.x - prev.x
+    if cw <= 0 or indent > cw or indent < -2.5 * cw then return false end
+    -- A word may have wrapped as a unit; a Chinese line normally leaves only
+    -- one glyph of slack. A noticeably shorter previous line ends a paragraph.
+    local word = nextLine.text:match("^%a+")
+    local slack = word and math.min(#word * 1.4 + 1, 12) or 1.5
+    local remaining = (math.max(col.edge, nextLine.right) - prev.right) / cw
+    if remaining > slack then return false end
+    -- A full line may end at a period inside an established paragraph. A
+    -- change of leading, an indent or room for the next word argues against it.
+    if prev.finished then
+        return col.step and following and not following.protected and not nextLine.finished
+            and math.abs(nextLine.y - following.y - step) < step * 0.2
+            and math.abs(col.step - step) <= col.step * 0.2 and math.abs(indent) < cw * 0.5
+            and remaining <= 3 and (prev.last == 0x2E or prev.last == 0x3002)
+    end
+    if prev.text:match("%w%-$") or prev.text:match(",$") or prev.text:match("，$")
+        or prev.text:match("、$") or openingPunctuation[prev.last] then return true end
+    if #col.parts > 1 then return true end
+    if isCJKBoundary(prev.last) or isCJKBoundary(nextLine.first) then
+        if prev.text:find("，", 1, true) or prev.length >= 16 then return true end
+        if prev.length >= 8 and (nextLine.length >= 6 or not nextLine.finished) then
+            -- Repeated short field names often share a suffix (e.g. 权限设置).
+            local suffix = prev.text:match(utf8.charpattern:rep(3) .. "$")
+            return not suffix or nextLine.text:sub(-#suffix) ~= suffix
+        end
+        return prev.length >= 5 and nextLine.finished and prev.length == nextLine.length
+            and math.abs(prev.right - nextLine.right) < cw * 0.8
+    end
+    return prev.text:find("%S%s+%S+%s+%S") and (nextLine.text:match("^%l") or prev.length >= 32)
+end
+
+local function appendLine(col, line)
+    local prev = col.last
+    -- A visible hyphen may be part of a word, URL or identifier. Never delete it.
+    local tight = prev.text:match("%w%-$") or openingPunctuation[prev.last] or closingPunctuation[line.first]
+        or (isCJKBoundary(prev.last) and isCJKBoundary(line.first))
+    col.parts[#col.parts + 1] = tight and "" or " "
+    col.parts[#col.parts + 1] = line.text
+    col.step = prev.y - line.y
+    col.edge, col.last = math.max(col.edge, line.right), line
+end
+
+local function reflowRows(buffer, lines)
+    local merged, i = 0, 1
+    while i <= #buffer do
+        local left = column(buffer[i])
+        local right = buffer[i].side and column(buffer[i].side)
+        local paired = false
+        i = i + 1
+        while i <= #buffer do
+            local row, following = buffer[i], buffer[i + 1]
+            if row.side then
+                -- Require independent evidence on both sides before changing
+                -- row-major fields into two paragraphs in column order.
+                if not right or not wraps(left, row) or not wraps(right, row.side) then break end
+                appendLine(left, row)
+                appendLine(right, row.side)
+                paired, merged = true, merged + 2
+            elseif wraps(left, row, following) then
+                appendLine(left, row)
+                merged = merged + 1
+            elseif paired and wraps(right, row) then
+                appendLine(right, row)
+                merged = merged + 1
+            else
+                break
+            end
+            i = i + 1
+        end
+        local text = table.concat(left.parts)
+        if right and not paired then text = text .. "\t" .. right.parts[1] end
+        lines[#lines + 1] = text
+        if paired then lines[#lines + 1] = table.concat(right.parts) end
+    end
+    return merged
+end
+
+function M.format(items, options)
     local normalized = normalizedItems(items)
-    if #normalized == 0 then return "", { items = 0, rows = 0, columns = 0 } end
+    if #normalized == 0 then return "", { items = 0, rows = 0, columns = 0, regions = 0, merged = 0 } end
 
     local kept = {}
     for _, item in ipairs(normalized) do
@@ -760,6 +903,11 @@ function M.format(items)
     local maximumColumns = summaryColumns
     for _, region in ipairs(tableRegions) do maximumColumns = math.max(maximumColumns, region.columnCount) end
     local lines = {}
+    local pending, mergedRows = {}, 0
+    local function flushPending()
+        if #pending > 0 then mergedRows = mergedRows + reflowRows(pending, lines) end
+        pending = {}
+    end
     for rowIndex, row in ipairs(rows) do
         local tableRegion
         for _, region in ipairs(tableRegions) do
@@ -767,11 +915,14 @@ function M.format(items)
         end
         local summary = summaries[rowIndex]
         if summary then
+            flushPending()
             lines[#lines + 1] = table.concat(summary.headings, "\t")
             lines[#lines + 1] = table.concat(summary.cells, "\t")
         elseif summaryRows[rowIndex] then
             -- Emitted with its aligned labels at the start of the summary block.
+            flushPending()
         elseif tableRegion and rowIndex >= tableRegion.first and rowIndex <= tableRegion.last then
+            flushPending()
             if rowIndex < tableRegion.bodyFirst then
                 if rowIndex == tableRegion.first then
                     local header = { items = {} }
@@ -785,16 +936,20 @@ function M.format(items)
                 local cells = mappedRow(row, tableRegion.boundaries, tableRegion.columnCount, "body")
                 lines[#lines + 1] = table.concat(cells, "\t")
             end
-        else
+        elseif options and options.preserveLines then
             lines[#lines + 1] = plainRow(row)
+        else
+            pending[#pending + 1] = proseRow(row)
         end
     end
+    flushPending()
 
     return table.concat(lines, "\n"), {
         items = #normalized,
         rows = #lines,
         columns = maximumColumns,
         regions = #tableRegions,
+        merged = mergedRows,
     }
 end
 
